@@ -2562,10 +2562,13 @@ static void record_wakeup(DiskState& d) {
         w.name  = "no I/O";
         msg += " - no I/O seen (spin-up command, SMART or similar)";
     }
+    // shfs and Unwake only pass requests on: once the requester is known, theirs
+    // are most likely its own requests on the way to the disk
+    bool requester_known = pick && !pick->via_shfs;
     std::vector<std::string> others;
     for (const auto* list : {&suspects, &blocked})
         for (const auto& s : *list)
-            if (&s != pick && (!pick || s.label != pick->label) &&
+            if (&s != pick && (!pick || s.label != pick->label) && !(requester_known && s.via_shfs) &&
                 std::find(others.begin(), others.end(), s.label) == others.end())
                 others.push_back(s.label);
     for (const auto& o : others) w.also += (w.also.empty() ? "" : ", ") + o;
