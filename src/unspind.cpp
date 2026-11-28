@@ -2028,11 +2028,18 @@ static void resolve_smb(Suspect& s) {
 // tells only the FUSE server who asked. The file exists only while Unwake runs
 // and has such requests; without Unwake nothing here changes. Format: a header
 // "unwake-inflight 1 PID" (PID: unwaked), then one line per request:
-// caller thread id TAB start (epoch ms) TAB operation TAB disk mountpoint
-// ("/mnt/disk2", empty if not known) TAB path below /mnt/user ("/share/...").
+// caller thread id TAB start (epoch ms) TAB operation TAB route TAB disk
+// mountpoint ("/mnt/disk2", may be empty) TAB path below /mnt/user ("/share/...").
+// Route "direct": it can wake only its disk. "shfs": shfs looks the path up on
+// every disk that has the folder, so it can wake any of them; its disk, if
+// given, is the one disk that holds the folder.
 static const std::string UNWAKE_INFLIGHT = "/var/run/unwaked.inflight";
 
-struct UnwakeRequest { pid_t tid = 0; int64_t start_ms = 0; std::string op, branch, rel; };
+struct UnwakeRequest {
+    pid_t tid = 0; int64_t start_ms = 0; std::string op, route, branch, rel;
+    // whether it can have woken the disk mounted at mount
+    bool can_wake(const std::string& mount) const { return branch == mount || route != "direct"; }
+};
 
 static std::vector<UnwakeRequest> unwake_requests() {
     std::vector<UnwakeRequest> out;
@@ -2048,7 +2055,7 @@ static std::vector<UnwakeRequest> unwake_requests() {
     // left behind by an Unwake that's gone
     if (read_first_line("/proc/" + std::to_string(upid) + "/comm") != "unwaked") return out;
     while (std::getline(in, line)) {
-        std::string f[4];
+        std::string f[5];
         size_t p = 0;
         bool ok = true;
         for (auto& x : f) {
@@ -2062,7 +2069,8 @@ static std::vector<UnwakeRequest> unwake_requests() {
         r.tid      = (pid_t)atol(f[0].c_str());
         r.start_ms = atoll(f[1].c_str());
         r.op       = f[2];
-        r.branch   = f[3];
+        r.route    = f[3];
+        r.branch   = f[4];
         r.rel      = line.substr(p);   // the rest: a path may hold a tab
         if (r.tid > 0 && !r.rel.empty() && r.rel[0] == '/') out.push_back(std::move(r));
     }
@@ -2110,7 +2118,7 @@ static void resolve_shfs(Suspect& s, const DiskState& d) {
     auto rel = s.path.substr(d.mount.size());
     if (s.via_unwake)
         for (const auto& r : unwake_requests()) {
-            if (r.rel != rel || (!r.branch.empty() && r.branch != d.mount)) continue;
+            if (r.rel != rel || !r.can_wake(d.mount)) continue;
             auto pid = thread_group(r.tid);
             if (pid <= 0) continue;
             auto u    = describe_process(pid);
@@ -2366,12 +2374,16 @@ static void scan_blocked(DiskState& d) {
     }
     closedir(proc);
     // A program waiting for a FUSE answer isn't in uninterruptible sleep, so the
-    // scan above misses it; Unwake lists those it serves. Requests it sent to
-    // this disk count most, requests it sent to shfs (disk unknown) if they
-    // began around the spin-up.
+    // scan above misses it; Unwake lists those it serves. Requests for this
+    // disk count most; requests shfs looks up on every disk count for any disk
+    // that starts spinning up while they wait.
+    int skipped = 0;
     for (const auto& r : unwake_requests()) {
         bool here = r.branch == d.mount;
-        if (!here && !(r.branch.empty() && (!d.io_at_ms || r.start_ms >= d.io_at_ms - 3000))) continue;
+        if (!r.can_wake(d.mount) || (!here && d.io_at_ms && r.start_ms < d.io_at_ms - 3000)) {
+            ++skipped;
+            continue;
+        }
         auto pid = thread_group(r.tid);
         if (pid <= 0) continue;
         int  rank = here ? 4 : 2;
@@ -2392,6 +2404,7 @@ static void scan_blocked(DiskState& d) {
         }
     }
     if (seen.empty()) seen = " nothing of this disk";
+    if (skipped) seen += " (" + std::to_string(skipped) + " Unwake request(s) for other disks)";
     if (seen != d.blocked_logged)
         log_debug(d.name + " spinning up, waiting:" + seen + (others.empty() ? "" : " - also waiting:" + others));
     d.blocked_logged = seen;
