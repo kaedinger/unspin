@@ -2077,6 +2077,8 @@ static std::string unwake_access(const std::string& op) {
         {"readdir", "listing a directory"},      {"open", "opening"},
         {"read", "reading"},                     {"create", "writing"},
         {"write", "writing"},                    {"fsync", "writing"},
+        {"fallocate", "writing"},                {"copy_file_range", "writing"},
+        {"readlink", "reading"},
         {"mkdir", "creating a folder"},          {"mknod", "creating"},
         {"symlink", "creating"},                 {"link", "creating"},
         {"unlink", "deleting"},                  {"rmdir", "deleting"},
@@ -2373,14 +2375,15 @@ static void scan_blocked(DiskState& d) {
         auto pid = thread_group(r.tid);
         if (pid <= 0) continue;
         int  rank = here ? 4 : 2;
-        auto path = (here ? d.mount : std::string("/mnt/user")) + r.rel;
+        // "/": an open file whose path Unwake can't resolve any more
+        auto path = r.rel == "/" ? std::string() : (here ? d.mount : std::string("/mnt/user")) + r.rel;
         auto s    = describe_process(pid);
         s.at_ms   = s.last_ms = d.blocked_scan_ms;
         s.access  = unwake_access(r.op);
         s.path    = path;
         s.blocked_rank = rank;
         seen += " " + read_first_line("/proc/" + std::to_string(pid) + "/comm") + "(" + std::to_string(pid) +
-                ") " + s.access + " " + qpath(path) + " via Unwake";
+                ") " + s.access + (path.empty() ? "" : " " + qpath(path)) + " via Unwake";
         auto old = std::find_if(d.blocked.begin(), d.blocked.end(), [&](const Suspect& b) { return b.pid == pid; });
         if (old != d.blocked.end()) {
             if (old->blocked_rank < rank) *old = std::move(s);
