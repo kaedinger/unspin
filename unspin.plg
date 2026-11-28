@@ -19,6 +19,11 @@
 >
 
 <CHANGES>
+### next
+- fix: Disk Spin-ups no longer shows a path from another program when Unwake passed the request on
+- feat: Disk Spin-ups names the program behind a request Unwake passed on, for example the SMB user and client (needs an Unwake version that lists its waiting requests)
+- feat: Disk Spin-ups names writes of extended attributes, attribute changes, creating, deleting and renaming
+
 ### 2026.11.25.54993
 - feat: quick link to Unwake at the top right of the settings page, with its name next to the icon
 - fix: Promote now "when the disks spin up" no longer spins up a disk to look up the folder
