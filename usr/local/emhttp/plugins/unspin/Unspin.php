@@ -865,6 +865,9 @@ if ($uw_installed || $uw_hint):
 
   function base(v) { return String(v).replace(/-beta$/, ''); }
 
+  // versions come from downloaded .plg files: escape them wherever they go into HTML
+  function esc(s) { return $('<i>').text(String(s)).html(); }
+
   // red like on the Plugins page: newer than what is installed (X and X-beta count as equal)
   function newer(ch) {
     return !!(dat && dat[ch]) && base(dat[ch].version) > base(ins.version);   // Unraid compares as strings too
@@ -875,7 +878,7 @@ if ($uw_installed || $uw_hint):
     var info = (dat && dat[ch])
       ? " <i class='fa fa-info-circle fa-fw blue-text' title='Release Notes' onclick=\"event.stopPropagation();openChanges('showchanges " + dat[ch].notes + "','Release Notes')\"></i>"
       : '';
-    return name + " <span class='hf-ch-v" + (newer(ch) ? " red-text" : "") + "'>v" + v + "</span>" + info;
+    return name + " <span class='hf-ch-v" + (newer(ch) ? " red-text" : "") + "'>v" + esc(v) + "</span>" + info;
   }
 
   function target() { return sw.is(':checked') ? 'beta' : 'stable'; }
@@ -897,7 +900,7 @@ if ($uw_installed || $uw_hint):
   function note(t) {
     var s = dat.stable.version, b = dat.beta.version;
     if (t === 'beta') {
-      return "This installs <b>v" + b + "</b> now.<br><br>" +
+      return "This installs <b>v" + esc(b) + "</b> now.<br><br>" +
         "From now on, the Plugins page offers you beta versions as updates. " +
         "Betas get new features first, but are tested less than stable releases.<br><br>" +
         "Community Applications won't list Unspin under Installed Apps while you're on the beta. " +
@@ -905,7 +908,7 @@ if ($uw_installed || $uw_hint):
         "Your settings stay as they are. You can switch back here at any time.";
     }
     var down = base(ins.version) > s;
-    return "This installs <b>v" + s + "</b> now.<br><br>" +
+    return "This installs <b>v" + esc(s) + "</b> now.<br><br>" +
       "From now on, the Plugins page only offers you stable releases as updates.<br><br>" +
       (down ? "<b>This is a downgrade.</b> Settings that only exist in the beta are dropped " +
               "the next time you save, and come back with their defaults if you switch to beta again.<br><br>" : "") +
