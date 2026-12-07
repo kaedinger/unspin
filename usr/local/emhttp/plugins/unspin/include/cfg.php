@@ -180,7 +180,8 @@ function promotion_stats() {
 
 // Disk wake-ups from the daemon's wakeups file (RAM copy, or the flash copy after
 // a reboot): "C date disk label count" lines per day, disk and cause, and
-// "W epoch disk label name access path also" lines for the recent wake-ups.
+// "W epoch disk label name access path also" lines for the recent wake-ups
+// ("also": others whose changes the same write carried).
 // Returns the same shape as promotion_stats() - a summary line, the header text
 // while open, and the detail HTML (one row per disk) - plus 'panel': one card per
 // disk with its counts per cause and its latest wake-ups, shown above the log.
@@ -224,7 +225,7 @@ function disk_wakeups() {
         $list = array_slice($by_disk[$disk] ?? [], 0, 20);
         foreach ($list as $i => $w) {
             $what  = trim($w['access'] . ($w['path'] !== '' ? ' ' . basename($w['path']) : ''));
-            $tip   = trim($w['path'] . ($w['also'] !== '' ? "\nAlso active: " . $w['also'] : ''));
+            $tip   = trim($w['path'] . ($w['also'] !== '' ? "\nAlso changed by: " . $w['also'] : ''));
             $rows .= '<tr' . ($i >= WAKE_SHOWN ? ' class="hf-wake-more"' : '') . ' title="' . $e($tip) . '">' .
                      '<td class="hf-wake-cause" data-full="' . $e($w['label']) . '">' . $e($w['label']) . '</td>' .
                      '<td class="recent-path" data-full="' . $e($what) . '">' . $e($what) . '</td>' .

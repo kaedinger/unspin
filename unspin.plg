@@ -20,7 +20,10 @@
 
 <CHANGES>
 ### next
-- feat: a kernel trace records what woke each disk, in /var/log/unspin-spinup-trace.log
+- feat: Disk Spin-ups names each cause from the kernel's own record of the spin-up, never from a guess; what the record can't show is listed as not traced (needs Unraid 7.3 or newer)
+- feat: with Unwake, Disk Spin-ups shows the path of the request that spun up the disk
+- feat: a disk spun up to store earlier changes (XFS journal, write-back) names the programs that made them
+- feat: the full record of each spin-up is in /var/log/unspin-spinup-trace.log
 - fix: the release channel switch escapes the version numbers it shows
 
 ### 2026.11.28.62996-beta
