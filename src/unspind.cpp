@@ -4,6 +4,7 @@
 // Compile: g++ -O2 -Wall -o unspind unspind.cpp
 // Requires: Linux kernel 2.6.37+ (fanotify), CAP_SYS_ADMIN (run as root)
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -17,8 +18,11 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <sstream>
+#include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,6 +32,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/fanotify.h>
 #include <sys/file.h>
 #include <sys/sendfile.h>
@@ -107,6 +112,7 @@ struct Config {
     bool                     pause_on_rsync            = true;  // pause event counting while any rsync process is running
     bool                     enable_pool_atime         = false; // turn access times on for target pools (Mover Tuning ATIME)
     bool                     track_wakeups             = true;  // log and count which process wakes a sleeping disk
+    bool                     spinup_trace              = true;  // dev: the kernel's record of each spin-up, to its own log (hidden key)
     std::string              promote_on_spinup         = "yes"; // rule fired on a sleeping disk: "yes" promote once it spins up, "parity" once parity is up too, "no" skip
     std::string              log_file                  = "/var/log/unspin.log";
     long                     log_max_size_mb           = 64;    // trim log once it exceeds this size
@@ -773,6 +779,7 @@ static void load_config() {
         {"PAUSE_ON_RSYNC",           "yes"},
         {"ENABLE_POOL_ATIME",        "no"},
         {"TRACK_WAKEUPS",            "yes"},
+        {"SPINUP_TRACE",             "yes"},
         {"PROMOTE_ON_SPINUP",        "yes"},
         {"EXCLUDE_PATTERNS",         "/nevercachethis,/orthis"},
         {"LOG_FILE",                 "/var/log/unspin.log"},
@@ -838,6 +845,7 @@ static void load_config() {
     _cfg.pause_on_rsync           = (get("PAUSE_ON_RSYNC")     != "no");
     _cfg.enable_pool_atime        = (get("ENABLE_POOL_ATIME")  == "yes");
     _cfg.track_wakeups            = (get("TRACK_WAKEUPS")      != "no");
+    _cfg.spinup_trace             = (get("SPINUP_TRACE")       != "no");
     _cfg.promote_on_spinup        = get("PROMOTE_ON_SPINUP");
     if (_cfg.promote_on_spinup != "parity" && _cfg.promote_on_spinup != "no") _cfg.promote_on_spinup = "yes";
     _cfg.log_file                 = get("LOG_FILE");
@@ -910,7 +918,8 @@ static void log_config() {
              (_cfg.rule3_min_reads == 0 ? std::string("off") : std::to_string(_cfg.rule3_min_reads)));
     if (_cfg.dry_run) log_info("DRY RUN mode - no files will be moved");
     log_info(std::string("Pool access times: ") + (_cfg.enable_pool_atime ? "enabled" : "disabled"));
-    log_info(std::string("Disk spin-up tracking: ") + (_cfg.track_wakeups ? "enabled" : "disabled"));
+    log_info(std::string("Disk spin-up tracking: ") + (_cfg.track_wakeups ? "enabled" : "disabled") +
+             (_cfg.track_wakeups && _cfg.spinup_trace ? ", with kernel trace" : ""));
     log_info(std::string("Promotion and spin-ups: ") +
              (_cfg.promote_on_spinup == "no"     ? "don't promote from a spun-down disk (skip)" :
               _cfg.promote_on_spinup == "parity" ? "promote when the disk and parity spin up" :
@@ -1560,6 +1569,7 @@ struct DiskState {
     std::string name;                  // "disk4"
     std::string device;                // "sdb"
     std::string mount;                 // "/mnt/disk4"
+    uint32_t    md_kdev = 0, sd_kdev = 0;  // its md device and its drive, as the kernel's trace numbers them
     bool        spundown     = false;  // as disks.ini reports it
     time_t      spundown_at  = 0;      // when Unspin saw it spin down (identifies the sleep period)
     IoCounters  baseline;              // counters at spin-down
@@ -1606,6 +1616,13 @@ static std::unordered_map<std::string, IoCounters> read_diskstats() {
     return out;
 }
 
+// A block device's number as the kernel's trace events give it (major << 20 | minor), 0 if none.
+static uint32_t trace_dev(const std::string& path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !S_ISBLK(st.st_mode)) return 0;
+    return (major(st.st_rdev) << 20) | minor(st.st_rdev);
+}
+
 // Re-reads disks.ini when it changed. Keeps the per-disk state across reloads,
 // so a spin-down baseline survives emhttpd rewriting the file.
 static void load_disks() {
@@ -1622,6 +1639,13 @@ static void load_disks() {
             d.device   = kv["device"];
             d.mount    = data ? kv["fsMountpoint"] : "";
             d.spundown = kv["spundown"] == "1";
+            // the file system sits on /dev/mdNp1 (/dev/mdN before Unraid 6.12)
+            if (data && d.name.rfind("disk", 0) == 0) {
+                auto md = "/dev/md" + d.name.substr(4);
+                d.md_kdev = trace_dev(md + "p1");
+                if (!d.md_kdev) d.md_kdev = trace_dev(md);
+            }
+            d.sd_kdev  = trace_dev("/dev/" + d.device);
             (data ? fresh : fresh_parity).push_back(d);
         }
         kv.clear();
@@ -2107,6 +2131,841 @@ static pid_t thread_group(pid_t tid) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Spin-up trace (dev): what the kernel records about each spin-up
+// ---------------------------------------------------------------------------
+// The kernel names the thread that sends each block I/O (tracepoint
+// block:block_bio_queue, on the disk's md device) with the kernel call stack
+// that led there, and every FUSE request with the thread that sent it
+// (fuse:fuse_request_send) and the thread that answered it (fuse_request_end).
+// The first I/O on a sleeping disk is what spun it up. When a FUSE server sent
+// it (Unwake's request threads, shfs), the request that thread answered next is
+// the one it was working on, and its sender is who asked - through as many
+// FUSE layers as there are. Nothing here is inferred from timing or from open
+// files. Each spin-up goes to TRACE_LOG next to Unspin's own conclusion.
+// A journal write or write-back is sent by a kernel thread, later than the
+// change it writes: xfs:xfs_trans_commit names the thread that made each change
+// on a sleeping disk (in memory, no I/O), and block_bio_complete shows how long
+// the first I/O really took.
+// Three trace instances of our own, removed on exit; nothing else is changed. A
+// reader thread empties them, so a long promotion doesn't overflow the buffer.
+static const std::string TRACE_LOG = "/var/log/unspin-spinup-trace.log";
+static const char* const TRACE_INSTANCES[] = {"unspind-block", "unspind-fuse", "unspind-xfs"};
+static constexpr int     TRACE_N        = 3;
+static constexpr size_t  TRACE_COMMITS_MAX = 400;            // XFS changes kept per disk and sleep
+static constexpr int64_t TRACE_KEEP_US  = 120 * 1000000LL;   // FUSE requests kept this long
+static constexpr size_t  TRACE_BIOS_MAX = 40;                // block I/Os kept per disk and sleep
+static constexpr size_t  TRACE_CMDS_MAX = 10;                // device commands kept per drive
+static constexpr off_t   TRACE_LOG_MAX  = 4 << 20;           // then it becomes TRACE_LOG.1
+
+struct TraceIo {
+    int64_t us = 0;                    // realtime, microseconds
+    pid_t   tid = 0;
+    std::string comm, rwbs, where;     // comm: the thread's name at the time
+    std::vector<std::string> stack;    // innermost call first
+};
+struct TraceSend { int64_t us; pid_t tid; std::string comm; int op; };
+struct TraceEnd  { int64_t us; uint32_t conn; uint64_t req; };
+struct TraceDone { int64_t us; std::string where; int err; };            // a block I/O completed
+struct TraceCommit { int64_t us; pid_t tid; std::string comm; std::vector<std::string> stack; };  // an XFS change, in memory
+
+// shared with the reader thread, under _tr_mu
+static std::mutex _tr_mu;
+static std::unordered_map<uint32_t, std::vector<TraceIo>> _tr_bios;   // md device -> I/Os since it slept
+static std::unordered_map<uint32_t, std::deque<TraceIo>>  _tr_cmds;   // drive -> its last device commands
+static std::map<std::pair<uint32_t, uint64_t>, TraceSend> _tr_sends;  // (connection, request id)
+static std::deque<std::pair<int64_t, std::pair<uint32_t, uint64_t>>> _tr_send_order;
+static std::unordered_map<pid_t, std::deque<TraceEnd>>    _tr_ends;   // answering thread -> its answers
+static std::map<int, std::string>                         _tr_op_names;
+static std::unordered_map<uint32_t, std::vector<TraceDone>>   _tr_dones;     // md device -> completions since it slept
+static std::unordered_map<uint32_t, std::vector<TraceCommit>> _tr_commits;   // md device -> XFS changes since it slept
+static std::unordered_map<uint32_t, size_t>                   _tr_commit_n;  // all of them, also past the kept ones
+static std::unordered_map<pid_t, std::string>                 _tr_titles;    // smbd thread -> "smbd[client]", seen when it sent
+static uint64_t _tr_lines = 0;
+
+// main thread only
+static std::string _tr_root;                       // .../tracing/instances
+static int         _tr_fd[TRACE_N] = {-1, -1, -1}; // trace_pipe of each instance
+static std::thread _tr_thread;
+static std::atomic<bool> _tr_stop{false};
+static std::string _tr_filter;                     // the block filters now set
+static std::unordered_set<uint32_t> _tr_watched;   // devices in them
+
+static bool trace_on() { return _tr_thread.joinable(); }
+
+static int64_t clock_us(clockid_t c) {
+    struct timespec ts;
+    clock_gettime(c, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static bool tr_write(const std::string& path, const std::string& v) {
+    int fd = open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = write(fd, v.data(), v.size()) == (ssize_t)v.size();
+    close(fd);
+    return ok;
+}
+
+// "<comm>-<tid> [<cpu>] <flags> <seconds>: <event>: <details>"; a stack is
+// "... <seconds>: <stack trace>" and then one " => function" line per call.
+struct TraceLine { std::string comm, event, rest; pid_t tid = 0; int cpu = -1; int64_t us = 0; };
+
+static bool parse_trace_line(const std::string& l, TraceLine& t, int64_t mono_to_real_us) {
+    if (l.empty() || l[0] == '#') return false;
+    size_t b = 0, e = 0;
+    for (;; b += 2) {   // the CPU field: " [" digits "]" (a name may hold "[", never " [007]")
+        b = l.find(" [", b);
+        if (b == std::string::npos) return false;
+        e = l.find(']', b + 2);
+        if (e != std::string::npos && e > b + 2 &&
+            std::all_of(l.begin() + b + 2, l.begin() + e, [](char c) { return isdigit((unsigned char)c); }))
+            break;
+    }
+    t.cpu = atoi(l.c_str() + b + 2);
+    auto who  = l.substr(0, b);
+    auto s    = who.find_first_not_of(' ');
+    auto dash = who.rfind('-');
+    if (s == std::string::npos || dash == std::string::npos || dash <= s) return false;
+    t.comm = who.substr(s, dash - s);
+    t.tid  = atoi(who.c_str() + dash + 1);
+    size_t p = e + 1;
+    for (;;) {   // flags (if shown), then the timestamp: the first word ending in ':'
+        p = l.find_first_not_of(' ', p);
+        if (p == std::string::npos) return false;
+        auto q = l.find(' ', p);
+        if (q == std::string::npos) return false;
+        if (l[q - 1] == ':') {
+            t.us = (int64_t)(strtod(l.c_str() + p, nullptr) * 1e6) + mono_to_real_us;
+            p = q + 1;
+            break;
+        }
+        p = q;
+    }
+    auto rest = l.substr(p);
+    auto c = rest.find(": ");
+    t.event = c == std::string::npos ? rest : rest.substr(0, c);
+    t.rest  = c == std::string::npos ? "" : rest.substr(c + 2);
+    // the trace's name cache may not know a new thread yet ("<...>"); it's still
+    // there now (blocked in its I/O), and may be gone when the report is written
+    if (t.comm == "<...>" && t.event != "<stack trace>" && t.tid > 0) {
+        auto n = read_first_line("/proc/" + std::to_string(t.tid) + "/comm");
+        if (!n.empty()) t.comm = n;
+    }
+    return true;
+}
+
+// reader thread only: where the " => " lines of the current stack go
+struct TraceStackTarget { uint32_t dev = 0; size_t idx = 0; int64_t us = 0; pid_t tid = 0; bool on = false; };
+static std::unordered_map<int, TraceStackTarget> _trs_last;   // CPU -> its last block I/O
+static TraceStackTarget _trs_now;
+
+static void trace_block_line(const std::string& line, int64_t off) {
+    auto f = line.find_first_not_of(' ');
+    if (f != std::string::npos && line.compare(f, 3, "=> ") == 0) {
+        if (!_trs_now.on) return;
+        auto it = _tr_bios.find(_trs_now.dev);
+        if (it == _tr_bios.end() || _trs_now.idx >= it->second.size()) return;
+        auto& io = it->second[_trs_now.idx];
+        if (io.us == _trs_now.us && io.tid == _trs_now.tid) io.stack.push_back(line.substr(f + 3));
+        return;
+    }
+    TraceLine t;
+    if (!parse_trace_line(line, t, off)) return;
+    _trs_now.on = false;
+    if (t.event == "<stack trace>") {
+        auto it = _trs_last.find(t.cpu);
+        if (it != _trs_last.end() && it->second.tid == t.tid) _trs_now = it->second;
+        _trs_last.erase(t.cpu);
+        return;
+    }
+    bool bio = t.event == "block_bio_queue";
+    if (!bio && t.event != "block_rq_issue") return;
+    unsigned maj = 0, mnr = 0;
+    char rwbs[16] = "";
+    if (sscanf(t.rest.c_str(), "%u,%u %15s", &maj, &mnr, rwbs) != 3) return;
+    uint32_t dev = (maj << 20) | mnr;
+    TraceIo io;
+    io.us   = t.us;
+    io.tid  = t.tid;
+    io.comm = t.comm;
+    io.rwbs = rwbs;
+    auto w = t.rest.find(' ', t.rest.find(' ') + 1);            // past "maj,min rwbs"
+    io.where = w == std::string::npos ? "" : t.rest.substr(w + 1);
+    auto br = io.where.rfind(" [");
+    if (br != std::string::npos) io.where.erase(br);
+    _trs_last.erase(t.cpu);
+    if (bio) {
+        auto& v = _tr_bios[dev];
+        if (v.size() >= TRACE_BIOS_MAX) return;
+        v.push_back(std::move(io));
+        TraceStackTarget st;
+        st.dev = dev; st.idx = v.size() - 1; st.us = t.us; st.tid = t.tid; st.on = true;
+        _trs_last[t.cpu] = st;
+    } else if (io.rwbs.find('N') != std::string::npos) {     // a command, not data: SMART, hdparm, standby
+        auto& q = _tr_cmds[dev];
+        q.push_back(std::move(io));
+        if (q.size() > TRACE_CMDS_MAX) q.pop_front();
+    }
+}
+
+static void trace_fuse_line(const std::string& line, int64_t off) {
+    TraceLine t;
+    if (!parse_trace_line(line, t, off)) return;
+    unsigned conn = 0;
+    unsigned long long req = 0;
+    if (t.event == "fuse_request_send") {
+        int op = 0;
+        if (sscanf(t.rest.c_str(), "connection %u req %llu opcode %d", &conn, &req, &op) != 3) return;
+        if (!_tr_op_names.count(op)) {
+            auto a = t.rest.find('('), z = t.rest.find(')');
+            if (a != std::string::npos && z != std::string::npos && z > a) _tr_op_names[op] = t.rest.substr(a + 1, z - a - 1);
+        }
+        auto key = std::make_pair((uint32_t)conn, (uint64_t)req);
+        _tr_sends[key] = {t.us, t.tid, t.comm, op};
+        _tr_send_order.push_back({t.us, key});
+        // the thread name is cut to 15 characters ("smbd[10.10.10.1"), and an SMB
+        // connection's process may be gone by the time a spin-up is written
+        if (t.comm.rfind("smbd", 0) == 0 && !_tr_titles.count(t.tid)) {
+            if (_tr_titles.size() > 4096) _tr_titles.clear();
+            std::ifstream f("/proc/" + std::to_string(t.tid) + "/cmdline");
+            std::string title;
+            std::getline(f, title, '\0');
+            _tr_titles[t.tid] = title.empty() ? t.comm : title;
+        }
+    } else if (t.event == "fuse_request_end") {
+        if (sscanf(t.rest.c_str(), "connection %u req %llu", &conn, &req) != 2) return;
+        _tr_ends[t.tid].push_back({t.us, conn, (uint64_t)req});
+    }
+}
+
+// reader thread only: the XFS change the next " => " lines belong to
+static std::unordered_map<int, TraceStackTarget> _trx_last;   // CPU -> its last XFS change
+static TraceStackTarget _trx_now;
+
+// "9,2 RM 2147484520 + 8 [0]" (block_bio_complete), "dev 9:2 trans 1f flags 0x0 caller ..." (xfs_trans_commit),
+// each followed by its kernel stack
+static void trace_xfs_line(const std::string& line, int64_t off) {
+    auto f = line.find_first_not_of(' ');
+    if (f != std::string::npos && line.compare(f, 3, "=> ") == 0) {
+        if (!_trx_now.on) return;
+        auto it = _tr_commits.find(_trx_now.dev);
+        if (it == _tr_commits.end() || _trx_now.idx >= it->second.size()) return;
+        auto& c = it->second[_trx_now.idx];
+        if (c.us == _trx_now.us && c.tid == _trx_now.tid && c.stack.size() < 30) c.stack.push_back(line.substr(f + 3));
+        return;
+    }
+    TraceLine t;
+    if (!parse_trace_line(line, t, off)) return;
+    _trx_now.on = false;
+    if (t.event == "<stack trace>") {
+        auto it = _trx_last.find(t.cpu);
+        if (it != _trx_last.end() && it->second.tid == t.tid) _trx_now = it->second;
+        _trx_last.erase(t.cpu);
+        return;
+    }
+    _trx_last.erase(t.cpu);
+    unsigned maj = 0, mnr = 0;
+    if (t.event == "block_bio_complete") {
+        char rwbs[16] = "";
+        if (sscanf(t.rest.c_str(), "%u,%u %15s", &maj, &mnr, rwbs) != 3) return;
+        auto& v = _tr_dones[(maj << 20) | mnr];
+        if (v.size() >= TRACE_BIOS_MAX) return;
+        auto w = t.rest.find(' ', t.rest.find(' ') + 1);
+        std::string where = w == std::string::npos ? "" : t.rest.substr(w + 1);
+        int err = 0;
+        auto br = where.rfind(" [");
+        if (br != std::string::npos) { err = atoi(where.c_str() + br + 2); where.erase(br); }
+        v.push_back({t.us, where, err});
+    } else if (t.event == "xfs_trans_commit") {
+        if (sscanf(t.rest.c_str(), "dev %u:%u", &maj, &mnr) != 2) return;
+        uint32_t dev = (maj << 20) | mnr;
+        ++_tr_commit_n[dev];
+        auto& v = _tr_commits[dev];
+        if (v.size() >= TRACE_COMMITS_MAX) return;
+        v.push_back({t.us, t.tid, t.comm, {}});
+        TraceStackTarget st;
+        st.dev = dev; st.idx = v.size() - 1; st.us = t.us; st.tid = t.tid; st.on = true;
+        _trx_last[t.cpu] = st;
+    }
+}
+
+static void trace_prune(int64_t now_us) {
+    auto cut = now_us - TRACE_KEEP_US;
+    while (!_tr_send_order.empty() && _tr_send_order.front().first < cut) {
+        auto it = _tr_sends.find(_tr_send_order.front().second);
+        if (it != _tr_sends.end() && it->second.us < cut) _tr_sends.erase(it);
+        _tr_send_order.pop_front();
+    }
+    for (auto it = _tr_ends.begin(); it != _tr_ends.end();) {
+        auto& q = it->second;
+        while (!q.empty() && q.front().us < cut) q.pop_front();
+        it = q.empty() ? _tr_ends.erase(it) : std::next(it);
+    }
+}
+
+static void trace_reader() {
+    struct pollfd pf[TRACE_N];
+    for (int i = 0; i < TRACE_N; ++i) pf[i] = {_tr_fd[i], POLLIN, 0};
+    std::string part[TRACE_N];
+    std::vector<char> buf(1 << 16);
+    int64_t pruned = 0;
+    while (!_tr_stop) {
+        if (poll(pf, TRACE_N, 500) < 0 && errno != EINTR) break;
+        bool got = false;
+        int64_t off = clock_us(CLOCK_REALTIME) - clock_us(CLOCK_MONOTONIC);   // trace clock "mono"
+        for (int i = 0; i < TRACE_N; ++i) {
+            ssize_t n;
+            while ((n = read(_tr_fd[i], buf.data(), buf.size())) > 0) { part[i].append(buf.data(), (size_t)n); got = true; }
+            size_t s = 0, e;
+            std::lock_guard<std::mutex> l(_tr_mu);
+            while ((e = part[i].find('\n', s)) != std::string::npos) {
+                auto line = part[i].substr(s, e - s);
+                if (i == 0)      trace_block_line(line, off);
+                else if (i == 1) trace_fuse_line(line, off);
+                else             trace_xfs_line(line, off);
+                s = e + 1;
+                ++_tr_lines;
+            }
+            part[i].erase(0, s);
+        }
+        auto now = clock_us(CLOCK_REALTIME);
+        if (now - pruned >= 1000000) {
+            std::lock_guard<std::mutex> l(_tr_mu);
+            trace_prune(now);
+            pruned = now;
+        }
+        if (!got) usleep(100000);   // in case poll reports data that isn't there
+    }
+}
+
+static void trace_remove_instance(const std::string& inst) {
+    if (access(inst.c_str(), F_OK) != 0) return;
+    tr_write(inst + "/tracing_on", "0");
+    tr_write(inst + "/events/enable", "0");
+    if (rmdir(inst.c_str()) != 0) log_warn("Spin-up trace: can't remove " + inst + ": " + strerror(errno));
+}
+
+static void trace_start() {
+    if (trace_on() || !_cfg.track_wakeups || !_cfg.spinup_trace) return;
+    _tr_root.clear();
+    for (const char* r : {"/sys/kernel/tracing", "/sys/kernel/debug/tracing"})
+        if (access((std::string(r) + "/instances").c_str(), F_OK) == 0) { _tr_root = std::string(r) + "/instances"; break; }
+    if (_tr_root.empty()) { log_info("Spin-up trace: kernel tracing not available - off"); return; }
+    auto blk  = _tr_root + "/" + TRACE_INSTANCES[0];
+    auto fuse = _tr_root + "/" + TRACE_INSTANCES[1];
+    auto xfs  = _tr_root + "/" + TRACE_INSTANCES[2];
+    std::string inst[TRACE_N] = {blk, fuse, xfs};
+    for (const auto& i : inst) trace_remove_instance(i);    // left over from a crash
+    std::string failed;
+    auto w = [&](const std::string& p, const std::string& v) {
+        if (failed.empty() && !tr_write(p, v)) failed = p + ": " + strerror(errno);
+    };
+    for (const auto& i : inst)
+        if (failed.empty() && mkdir(i.c_str(), 0700) != 0) failed = std::string("mkdir: ") + strerror(errno);
+    w(blk + "/trace_clock", "mono");
+    w(blk + "/buffer_size_kb", "256");
+    w(blk + "/options/stacktrace", "1");
+    w(blk + "/events/block/block_bio_queue/filter", "dev == 0");
+    w(blk + "/events/block/block_rq_issue/filter", "dev == 0");
+    w(blk + "/events/block/block_bio_queue/enable", "1");
+    w(blk + "/events/block/block_rq_issue/enable", "1");
+    w(fuse + "/trace_clock", "mono");
+    w(fuse + "/buffer_size_kb", "512");
+    w(fuse + "/events/fuse/fuse_request_send/enable", "1");
+    w(fuse + "/events/fuse/fuse_request_end/enable", "1");
+    w(xfs + "/trace_clock", "mono");
+    w(xfs + "/buffer_size_kb", "512");
+    w(xfs + "/options/stacktrace", "1");   // what each change was (setxattr, truncate, a time stamp)
+    w(xfs + "/events/block/block_bio_complete/filter", "dev == 0");
+    w(xfs + "/events/xfs/xfs_trans_commit/filter", "dev == 0");
+    w(xfs + "/events/block/block_bio_complete/enable", "1");
+    w(xfs + "/events/xfs/xfs_trans_commit/enable", "1");
+    for (int i = 0; i < TRACE_N && failed.empty(); ++i) {
+        _tr_fd[i] = open((inst[i] + "/trace_pipe").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (_tr_fd[i] < 0) failed = std::string("trace_pipe: ") + strerror(errno);
+    }
+    for (const auto& i : inst) w(i + "/tracing_on", "1");
+    if (!failed.empty()) {
+        log_warn("Spin-up trace: setting up the kernel trace failed (" + failed + ") - off");
+        for (auto& fd : _tr_fd) if (fd >= 0) { close(fd); fd = -1; }
+        for (const auto& i : inst) trace_remove_instance(i);
+        return;
+    }
+    _tr_filter = "dev == 0|dev == 0";
+    _tr_watched.clear();
+    _tr_stop = false;
+    // signals stay with the main thread: its poll() wakes on them
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    _tr_thread = std::thread(trace_reader);
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    log_info("Spin-up trace: on, kernel trace instances " + blk + ", " + fuse + " and " + xfs + ", written to " + TRACE_LOG);
+}
+
+static void trace_flush_reports(bool final);   // below
+
+static void trace_stop() {
+    if (!trace_on()) return;
+    trace_flush_reports(true);
+    _tr_stop = true;
+    _tr_thread.join();
+    for (auto& fd : _tr_fd) if (fd >= 0) { close(fd); fd = -1; }
+    for (auto* n : TRACE_INSTANCES) trace_remove_instance(_tr_root + "/" + n);
+    std::lock_guard<std::mutex> l(_tr_mu);
+    _tr_bios.clear(); _tr_cmds.clear(); _tr_sends.clear(); _tr_send_order.clear(); _tr_ends.clear();
+    _tr_dones.clear(); _tr_commits.clear(); _tr_commit_n.clear(); _tr_titles.clear();
+    log_info("Spin-up trace: off");
+}
+
+// Block I/O is traced only on disks that sleep or are spinning up (and until
+// their spin-up is recorded): a handful of events, not the array's traffic.
+static void trace_watch() {
+    if (!trace_on()) return;
+    std::vector<uint32_t> devs[2];
+    for (const auto& d : _disks)
+        if (d.spundown || d.woke_at_ms) {
+            if (d.md_kdev) devs[0].push_back(d.md_kdev);
+            if (d.sd_kdev) devs[1].push_back(d.sd_kdev);
+        }
+    std::string f[2];
+    for (int i = 0; i < 2; ++i) {
+        for (auto v : devs[i]) f[i] += (f[i].empty() ? "" : " || ") + std::string("dev == ") + std::to_string(v);
+        if (f[i].empty()) f[i] = "dev == 0";
+    }
+    auto key = f[0] + "|" + f[1];
+    if (key == _tr_filter) return;
+    {
+        std::lock_guard<std::mutex> l(_tr_mu);
+        for (auto v : devs[0])
+            if (!_tr_watched.count(v)) {   // a new sleep starts afresh
+                _tr_bios.erase(v); _tr_dones.erase(v); _tr_commits.erase(v); _tr_commit_n.erase(v);
+            }
+    }
+    _tr_watched.clear();
+    for (auto& v : devs) _tr_watched.insert(v.begin(), v.end());
+    auto blk = _tr_root + "/" + TRACE_INSTANCES[0];
+    auto xfs = _tr_root + "/" + TRACE_INSTANCES[2];
+    if (!tr_write(blk + "/events/block/block_bio_queue/filter", f[0]) ||
+        !tr_write(blk + "/events/block/block_rq_issue/filter", f[1]) ||
+        !tr_write(xfs + "/events/block/block_bio_complete/filter", f[0]) ||
+        !tr_write(xfs + "/events/xfs/xfs_trans_commit/filter", f[0]))
+        log_warn("Spin-up trace: setting the device filter failed: " + std::string(strerror(errno)));
+    _tr_filter = key;
+}
+
+struct TraceReport {
+    std::string disk, guess;
+    int64_t io_at_ms = 0, up_ms = 0, recorded_ms = 0;
+    std::vector<TraceIo> bios;
+    std::deque<TraceIo>  cmds;
+    uint32_t md = 0;
+    bool taken = false;            // dones and commits taken from the shared maps
+    std::vector<TraceDone>   dones;
+    std::vector<TraceCommit> commits;
+    size_t commit_n = 0;
+    std::vector<std::tuple<pid_t, std::string, std::string>> files;   // pid, access, path from file events
+};
+static std::vector<TraceReport> _tr_reports;
+
+static void trace_add_report(TraceReport r, uint32_t md, uint32_t sd) {
+    if (!trace_on()) return;
+    {
+        std::lock_guard<std::mutex> l(_tr_mu);
+        auto b = _tr_bios.find(md);
+        if (b != _tr_bios.end()) { r.bios = std::move(b->second); _tr_bios.erase(b); }
+        r.md = md;   // completions and changes: taken when the report is written, they may still come
+        auto c = _tr_cmds.find(sd);
+        if (c != _tr_cmds.end()) r.cmds = c->second;
+    }
+    _tr_reports.push_back(std::move(r));
+}
+
+struct TraceAnswer { bool found = false, sent_known = false; int64_t sent_us = 0, end_us = 0; pid_t tid = 0; std::string comm, op; uint32_t conn = 0; uint64_t req = 0; };
+
+// The request a FUSE server thread was working on at time at_us: the first one
+// it answered from then on (a server thread works on one request at a time).
+static TraceAnswer trace_answered(pid_t server_tid, int64_t at_us) {
+    TraceAnswer a;
+    std::lock_guard<std::mutex> l(_tr_mu);
+    auto it = _tr_ends.find(server_tid);
+    if (it == _tr_ends.end()) return a;
+    for (const auto& e : it->second) {
+        if (e.us < at_us) continue;
+        a.found  = true;
+        a.end_us = e.us;
+        a.conn   = e.conn;
+        a.req    = e.req;
+        auto s = _tr_sends.find({e.conn, e.req});
+        if (s != _tr_sends.end()) {
+            a.sent_known = true;
+            a.sent_us = s->second.us;
+            a.tid     = s->second.tid;
+            a.comm    = s->second.comm;
+            auto n = _tr_op_names.find(s->second.op);
+            a.op = n != _tr_op_names.end() ? n->second : "opcode " + std::to_string(s->second.op);
+        }
+        break;
+    }
+    return a;
+}
+
+static std::string tr_time(int64_t us) {
+    time_t s = (time_t)(us / 1000000);
+    struct tm tm_buf;
+    localtime_r(&s, &tm_buf);
+    char b[16];
+    strftime(b, sizeof(b), "%H:%M:%S", &tm_buf);
+    char ms[8];
+    snprintf(ms, sizeof(ms), ".%03d", (int)((us / 1000) % 1000));
+    return std::string(b) + ms;
+}
+
+static std::string tr_stack(const std::vector<std::string>& st) {
+    static const std::unordered_set<std::string> SKIP = {
+        "trace_event_raw_event_block_bio", "submit_bio_noacct_nocheck", "submit_bio_noacct", "submit_bio",
+        "do_syscall_64", "entry_SYSCALL_64_after_hwframe", "x64_sys_call"};
+    std::string out;
+    int n = 0;
+    for (const auto& f : st) {
+        if (SKIP.count(f)) continue;
+        if (n++ == 20) { out += " < ..."; break; }
+        out += (out.empty() ? "" : " < ") + f;
+    }
+    return out;
+}
+
+static bool tr_has(const std::vector<std::string>& st, const char* part) {
+    return std::any_of(st.begin(), st.end(), [&](const std::string& f) { return f.find(part) != std::string::npos; });
+}
+
+// smbd's full title ("smbd[10.10.10.187]"), as seen when it sent a request
+static std::string tr_title(pid_t tid) {
+    std::lock_guard<std::mutex> l(_tr_mu);
+    auto it = _tr_titles.find(tid);
+    return it == _tr_titles.end() ? std::string() : it->second;
+}
+
+// "uw-req(123) of unwaked(100)", "dd(456)", "smbd(789, gone)"
+static std::string tr_who(pid_t tid, const std::string& comm) {
+    auto pid = thread_group(tid);
+    auto t   = std::to_string(tid);
+    if (pid <= 0) {
+        auto title = tr_title(tid);
+        return (title.empty() ? comm : title) + "(" + t + ", gone)";
+    }
+    if (pid == tid) return comm + "(" + t + ")";
+    return comm + "(" + t + ") of " + read_first_line("/proc/" + std::to_string(pid) + "/comm") + "(" + std::to_string(pid) + ")";
+}
+
+static bool tr_fuse_server(pid_t tid, const std::string& comm) {
+    if (comm == "uw-req" || comm == "shfs") return true;
+    if (comm.rfind("uw-", 0) == 0) return false;   // Unwake's own background threads
+    auto pid = thread_group(tid);
+    if (pid <= 0) return false;
+    auto p = read_first_line("/proc/" + std::to_string(pid) + "/comm");
+    return p == "shfs" || p == "unwaked";           // an Unwake without thread names
+}
+
+// How many requests a FUSE server thread answered from..to: while its own I/O
+// was pending it can't answer any, so more than none means the pairing is wrong.
+static int tr_answers_between(pid_t tid, int64_t from, int64_t to) {
+    std::lock_guard<std::mutex> l(_tr_mu);
+    auto it = _tr_ends.find(tid);
+    if (it == _tr_ends.end()) return 0;
+    return (int)std::count_if(it->second.begin(), it->second.end(), [&](const TraceEnd& e) { return e.us >= from && e.us < to; });
+}
+
+// Unwake's requests that were passed on to a sleeping disk, by FUSE request ID
+// (fuse_in_header.unique: the "req" in the kernel's FUSE events):
+//   unwake-asleep 1 <pid>
+//   <req> TAB <caller tid> TAB <start ms> TAB <end ms|0> TAB <op> TAB <direct|shfs> TAB <disks> TAB </path>[ TAB </to>]
+static const std::string UNWAKE_ASLEEP = "/var/run/unwaked.asleep";
+struct UnwakeAsleep { pid_t tid = 0; int64_t start_ms = 0, end_ms = 0; std::string op, route, disks, path, to; };
+
+static std::map<uint64_t, UnwakeAsleep> unwake_asleep() {
+    std::map<uint64_t, UnwakeAsleep> out;
+    std::istringstream in(read_file(UNWAKE_ASLEEP));
+    std::string line, magic;
+    int  version = 0;
+    long upid    = 0;
+    std::getline(in, line);
+    std::istringstream h(line);
+    if (!(h >> magic >> version >> upid) || magic != "unwake-asleep" || version != 1 || upid <= 0) return out;
+    if (read_first_line("/proc/" + std::to_string(upid) + "/comm") != "unwaked") return out;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        size_t p = 0, t;
+        while (f.size() < 8 && (t = line.find('\t', p)) != std::string::npos) { f.push_back(line.substr(p, t - p)); p = t + 1; }
+        f.push_back(line.substr(p));
+        if (f.size() < 8) continue;
+        UnwakeAsleep a;
+        a.tid      = (pid_t)atol(f[1].c_str());
+        a.start_ms = atoll(f[2].c_str());
+        a.end_ms   = atoll(f[3].c_str());
+        a.op = f[4]; a.route = f[5]; a.disks = f[6]; a.path = f[7];
+        if (f.size() > 8) a.to = f[8];
+        out[strtoull(f[0].c_str(), nullptr, 10)] = std::move(a);
+    }
+    return out;
+}
+
+// The FUSE connection of Unwake's mount (the "connection" in the kernel's FUSE
+// events is the mount's device minor), 0 without Unwake. Request IDs count per connection.
+static uint32_t unwake_conn() {
+    std::ifstream f("/proc/self/mountinfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        auto dash = line.find(" - ");
+        if (dash == std::string::npos || line.compare(dash + 3, 12, "fuse.unwake ") != 0) continue;
+        std::istringstream s(line);
+        std::string id, parent, majmin;
+        if (!(s >> id >> parent >> majmin)) continue;
+        auto c = majmin.find(':');
+        if (c != std::string::npos) return (uint32_t)atol(majmin.c_str() + c + 1);
+    }
+    return 0;
+}
+
+static uint32_t _tr_uconn = 0;   // unwake_conn(), read for each report
+
+struct TraceWho { std::string label; pid_t tid = 0, pid = 0; uint64_t uw_req = 0; };
+
+// " "/mnt/user/x" (setxattr, Unwake request 123)", or why there's no path
+static std::string tr_unwake_path(const std::map<uint64_t, UnwakeAsleep>& asleep, const TraceWho& w) {
+    if (!w.uw_req) return {};
+    auto it = asleep.find(w.uw_req);
+    if (it == asleep.end()) return " (Unwake request " + std::to_string(w.uw_req) + " isn't in its list of requests to sleeping disks)";
+    const auto& a = it->second;
+    std::string s = " \"/mnt/user" + a.path + "\"" + (a.to.empty() ? "" : " -> \"/mnt/user" + a.to + "\"") +
+                    " (" + a.op + ", Unwake request " + std::to_string(w.uw_req) + ", to " + a.disks + ")";
+    if (a.tid != w.tid) s += " CHECK: Unwake names caller " + std::to_string(a.tid) + ", the trace " + std::to_string(w.tid);
+    return s;
+}
+
+// Follows a thread at time t to whoever asked, through the FUSE servers in between
+// (one "was answering" line each). io_done_us: when the I/O it sent completed (0:
+// not an I/O). False: not yet, an answer may still come.
+static bool tr_follow(pid_t tid, std::string comm, int64_t t, int64_t io_done_us, bool final,
+                      std::ostringstream& o, const std::string& ind, TraceWho& w) {
+    for (int hop = 0; hop < 4; ++hop) {
+        if (!tr_fuse_server(tid, comm)) {
+            w.tid = tid;
+            if (comm.rfind("uw-", 0) == 0) { w.label = "Unwake's own thread " + comm + " (not a request)"; return true; }
+            w.pid = thread_group(tid);
+            if (w.pid > 0) {
+                auto s = describe_process(w.pid);
+                if (s.smb) resolve_smb(s);
+                w.label = s.label + (s.detail.empty() ? "" : " (" + s.detail + ")");
+            } else {
+                auto title = tr_title(tid);
+                w.label = (title.empty() ? comm : title) + " (exited)";
+            }
+            return true;
+        }
+        auto a = trace_answered(tid, t);
+        if (!a.found && !final) return false;
+        if (!a.found) {
+            o << ind << comm << "(" << tid << ") answered no FUSE request since - still busy?\n";
+            w.label = comm + " - its request not traced";
+            return true;
+        }
+        if (!a.sent_known) {
+            o << ind << comm << "(" << tid << ") was answering request " << a.req << " (connection " << a.conn
+              << "), sent before the trace window\n";
+            w.label = comm + " - its request not traced";
+            return true;
+        }
+        o << ind << comm << "(" << tid << ") was answering " << a.op << " req " << a.req << " (connection "
+          << a.conn << "), sent " << tr_time(a.sent_us) << " by " << tr_who(a.tid, a.comm) << ", answered "
+          << tr_time(a.end_us) << " (" << (a.end_us - a.sent_us) / 1000 << " ms)\n";
+        if (_tr_uconn && a.conn == _tr_uconn) w.uw_req = a.req;   // the request Unwake got from the caller
+        if (hop == 0 && io_done_us > t) {
+            int n = tr_answers_between(tid, t, io_done_us);
+            if (n > 0)
+                o << ind << "  CHECK: " << comm << "(" << tid << ") answered " << n << " request(s) while its I/O was pending ("
+                  << tr_time(t) << " to " << tr_time(io_done_us) << ") - this pairing can't be right\n";
+        }
+        tid  = a.tid;
+        comm = a.comm;
+        t    = a.sent_us;
+    }
+    w.label = comm + " - more than 4 FUSE layers";
+    return true;
+}
+
+// What an XFS change was, from its stack: the XFS function that made it and the
+// call that led there ("xfs_vn_update_time < ... < __x64_sys_pwrite64")
+static std::string tr_change(const std::vector<std::string>& st) {
+    static const std::unordered_set<std::string> OUTER_SKIP = {
+        "do_syscall_64", "entry_SYSCALL_64_after_hwframe", "x64_sys_call", "ret_from_fork", "ret_from_fork_asm",
+        "kthread", "worker_thread", "process_one_work"};
+    std::string inner, outer;
+    for (const auto& f : st) {
+        if (f.rfind("trace_", 0) == 0 || f.rfind("xfs_trans_", 0) == 0 || f.rfind("__xfs_trans_", 0) == 0 ||
+            f.rfind("xfs_defer_", 0) == 0) continue;
+        inner = f;
+        break;
+    }
+    for (auto it = st.rbegin(); it != st.rend(); ++it)
+        if (!OUTER_SKIP.count(*it)) { outer = *it; break; }
+    if (inner.empty()) return st.empty() ? "(no stack)" : outer;
+    return inner == outer ? inner : inner + " < ... < " + outer;
+}
+
+// Writes one spin-up. False: not yet - a FUSE answer the chain needs may still come.
+static bool trace_write_report(TraceReport& r, bool final) {
+    if (!r.taken) {
+        std::lock_guard<std::mutex> l(_tr_mu);
+        auto dn = _tr_dones.find(r.md);
+        if (dn != _tr_dones.end()) { r.dones = std::move(dn->second); _tr_dones.erase(dn); }
+        auto cm = _tr_commits.find(r.md);
+        if (cm != _tr_commits.end()) { r.commits = std::move(cm->second); _tr_commits.erase(cm); }
+        auto cn = _tr_commit_n.find(r.md);
+        if (cn != _tr_commit_n.end()) { r.commit_n = cn->second; _tr_commit_n.erase(cn); }
+        r.taken = true;
+    }
+    _tr_uconn = unwake_conn();
+    auto asleep = unwake_asleep();
+    std::ostringstream o;
+    std::sort(r.bios.begin(), r.bios.end(), [](const TraceIo& a, const TraceIo& b) { return a.us < b.us; });
+    time_t rec = (time_t)(r.recorded_ms / 1000);
+    struct tm rec_tm;
+    localtime_r(&rec, &rec_tm);
+    char date[16];
+    strftime(date, sizeof(date), "%Y-%m-%d", &rec_tm);
+    o << date << " " << r.disk << " spin-up (Unspin saw I/O at "
+      << tr_time(r.io_at_ms * 1000) << ", up at " << (r.up_ms ? tr_time(r.up_ms * 1000) : std::string("?")) << ")\n";
+    o << "  Unspin's conclusion: " << r.guess << "\n";
+    std::string verdict, path;
+    bool deferred = false;   // the I/O writes what was changed earlier: the change is the cause
+    if (r.bios.empty()) {
+        o << "  kernel: no I/O through the file system on this disk while it slept\n";
+        verdict = "no file system I/O (a command to the drive itself, or a spin-up by Unraid)";
+    } else {
+        const auto& f = r.bios.front();
+        o << "  first I/O: " << tr_time(f.us) << " " << tr_who(f.tid, f.comm) << " " << f.rwbs << " " << f.where << "\n";
+        if (!f.stack.empty()) o << "    kernel: " << tr_stack(f.stack) << "\n";
+        int64_t done = 0;
+        for (const auto& d : r.dones)
+            if (d.us >= f.us && d.where == f.where) {
+                done = d.us;
+                o << "    completed " << tr_time(d.us) << " (" << (d.us - f.us) / 1000 << " ms)"
+                  << (d.err ? " with error " + std::to_string(d.err) : "") << "\n";
+                break;
+            }
+        if (!done) {
+            o << "    completion not seen (" << r.dones.size() << " traced";
+            if (!r.dones.empty()) o << ", first " << tr_time(r.dones.front().us) << " " << r.dones.front().where;
+            o << ")\n";
+        }
+        if (tr_has(f.stack, "kthread") || tr_has(f.stack, "worker_thread")) {
+            deferred = true;
+            verdict = (tr_has(f.stack, "xlog_") ? "XFS journal write" :
+                       tr_has(f.stack, "xfsaild") ? "XFS metadata write-back" :
+                       tr_has(f.stack, "wb_workfn") ? "write-back of buffered file data" : "a kernel thread") +
+                      std::string(" (") + f.comm + ")";
+        } else if (tr_has(f.stack, "__fput") && tr_has(f.stack, "writepages")) {
+            // the last close of a file written to earlier flushes it, in whichever thread
+            // drops the last reference - not necessarily the one that wrote
+            deferred = true;
+            verdict = "write-back of a file on its last close (closed by " + tr_who(f.tid, f.comm) + ")";
+        } else {
+            TraceWho w;
+            if (!tr_follow(f.tid, f.comm, f.us, done, final, o, "    ", w)) return false;
+            verdict = w.label;
+            if (w.uw_req) path = tr_unwake_path(asleep, w);
+            else            // no FUSE request: the program used the disk itself (or passthrough)
+                for (const auto& [fp, acc, p] : r.files)
+                    if (w.pid > 0 && fp == w.pid && !p.empty()) {
+                        path = " \"" + p + "\" (" + acc + ", from a file event of that process, not traced)";
+                        break;
+                    }
+        }
+        // the rest, queued behind the first one
+        std::map<std::string, int> rest;
+        for (size_t i = 1; i < r.bios.size(); ++i) rest[r.bios[i].comm + "(" + std::to_string(r.bios[i].tid) + ") " + r.bios[i].rwbs]++;
+        if (!rest.empty()) {
+            o << "  more I/O until recorded:";
+            bool first = true;
+            for (const auto& [k, n] : rest) { o << (first ? " " : ", ") << k << (n > 1 ? " x" + std::to_string(n) : ""); first = false; }
+            o << (r.bios.size() >= TRACE_BIOS_MAX ? " (first " + std::to_string(TRACE_BIOS_MAX) + " only)" : "") << "\n";
+        }
+    }
+    // XFS changes on the disk: in memory until the journal (or the file's data) is
+    // written. Those before the first I/O are what a journal write or write-back
+    // carries. One line per thread and kind of change, followed to whoever asked.
+    std::vector<std::string> changers;
+    if (!r.commits.empty()) {
+        int64_t first_io = r.bios.empty() ? INT64_MAX : r.bios.front().us;
+        size_t before = (size_t)std::count_if(r.commits.begin(), r.commits.end(), [&](const TraceCommit& c) { return c.us < first_io; });
+        o << "  XFS changes since it slept: " << r.commit_n
+          << (r.commit_n > r.commits.size() ? " (first " + std::to_string(r.commits.size()) + " kept)" : "")
+          << ", " << before << " of them before the first I/O\n";
+        std::vector<std::pair<std::string, std::pair<const TraceCommit*, size_t>>> kinds;   // "tid|change" -> (first, count)
+        for (const auto& c : r.commits) {
+            if (c.us >= first_io) continue;
+            auto key = std::to_string(c.tid) + "|" + tr_change(c.stack);
+            auto it = std::find_if(kinds.begin(), kinds.end(), [&](const auto& k) { return k.first == key; });
+            if (it == kinds.end()) kinds.push_back({key, {&c, 1}});
+            else ++it->second.second;
+        }
+        size_t shown = 0;
+        for (const auto& [key, v] : kinds) {
+            if (shown++ == 10) { o << "    ... and " << kinds.size() - 10 << " more\n"; break; }
+            const auto* c = v.first;
+            o << "    " << tr_time(c->us) << " " << tr_who(c->tid, c->comm) << ": " << tr_change(c->stack)
+              << (v.second > 1 ? " x" + std::to_string(v.second) : "") << "\n";
+            TraceWho w;
+            if (!tr_follow(c->tid, c->comm, c->us, 0, final, o, "      ", w)) return false;
+            o << "      by " << w.label << tr_unwake_path(asleep, w) << "\n";
+            if (std::find(changers.begin(), changers.end(), w.label) == changers.end()) changers.push_back(w.label);
+        }
+    }
+    if (_tr_uconn) {   // what Unwake's list held for this disk when the report was written
+        auto mnt = "/mnt/" + r.disk;
+        size_t n = 0;
+        int64_t lo = INT64_MAX, hi = 0;
+        for (const auto& [req, a] : asleep) {
+            std::istringstream ds(a.disks);
+            std::string d;
+            while (std::getline(ds, d, ','))
+                if (d == mnt) { ++n; lo = std::min(lo, a.start_ms); hi = std::max(hi, a.start_ms); break; }
+        }
+        o << "  Unwake's list for " << mnt << ": "
+          << (n ? std::to_string(n) + " requests, started " + tr_time(lo * 1000) + " to " + tr_time(hi * 1000) : std::string("none")) << "\n";
+    }
+    if (deferred) {
+        if (changers.empty()) verdict += "; no XFS change was traced before it";
+        else {
+            verdict += " of changes made before it by ";
+            for (size_t i = 0; i < changers.size(); ++i) verdict += (i ? ", " : "") + changers[i];
+        }
+    }
+    for (const auto& c : r.cmds)
+        if (c.us >= (r.io_at_ms - 60000) * 1000)
+            o << "  drive command: " << tr_time(c.us) << " " << tr_who(c.tid, c.comm) << " " << c.rwbs << " " << c.where << "\n";
+    o << "  kernel says: " << verdict << path << "\n";
+    struct stat st;
+    if (stat(TRACE_LOG.c_str(), &st) == 0 && st.st_size > TRACE_LOG_MAX) rename(TRACE_LOG.c_str(), (TRACE_LOG + ".1").c_str());
+    std::ofstream out(TRACE_LOG, std::ios::app);
+    out << o.str() << "\n";
+    return true;
+}
+
+// Written a few seconds after the spin-up is recorded: the answers the chain
+// needs come when the disk is up. At most a minute later, with what there is.
+static void trace_flush_reports(bool final) {
+    auto now = now_ms();
+    for (auto it = _tr_reports.begin(); it != _tr_reports.end();) {
+        auto age = now - it->recorded_ms;
+        if (!final && age < 3000) { ++it; continue; }
+        if (trace_write_report(*it, final || age >= 60000)) it = _tr_reports.erase(it);
+        else ++it;
+    }
+}
+
 // Containers, VMs and SMB clients mostly use /mnt/user, so the process that
 // touches the disk is shfs (or Unwake). With Unwake, its list of waiting
 // requests names the requester. Otherwise the real requester holds the same
@@ -2378,7 +3237,8 @@ static void scan_blocked(DiskState& d) {
     // disk count most; requests shfs looks up on every disk count for any disk
     // that starts spinning up while they wait.
     int skipped = 0;
-    for (const auto& r : unwake_requests()) {
+    auto reqs = unwake_requests();
+    for (const auto& r : reqs) {
         bool here = r.branch == d.mount;
         if (!r.can_wake(d.mount) || (!here && d.io_at_ms && r.start_ms < d.io_at_ms - 3000)) {
             ++skipped;
@@ -2517,6 +3377,7 @@ static void flush_wakeups(bool force = false) {
 }
 
 static void record_wakeup(DiskState& d) {
+    auto up_ms = d.woke_at_ms;
     d.woke_at_ms = 0;
     if (_cfg.track_wakeups) resolve_shfs_suspects(d, true);
     auto suspects = std::move(d.suspects);
@@ -2589,6 +3450,19 @@ static void record_wakeup(DiskState& d) {
 
     if (pick && pick->pid == getpid()) log_warn(msg + " - Unspin should never spin up a data disk, please report this");
     else                               log_info(msg);
+
+    if (trace_on()) {
+        TraceReport r;
+        r.disk        = d.name;
+        r.guess       = msg.substr(std::string("Spin-up: " + d.name).size());
+        r.guess.erase(0, r.guess.find_first_not_of(" -"));
+        r.io_at_ms    = d.io_at_ms;
+        r.up_ms       = up_ms;
+        r.recorded_ms = now_ms();
+        for (const auto* list : {&suspects, &blocked})
+            for (const auto& s : *list) r.files.emplace_back(s.pid, s.access, s.path);
+        trace_add_report(std::move(r), d.md_kdev, d.sd_kdev);
+    }
 
     for (auto* f : {&w.label, &w.name, &w.access, &w.path, &w.also}) *f = wake_field(*f);
     check_wakeups_reset();
@@ -4034,6 +4908,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     check_pool_atime();
+    trace_start();
 
     _last_cleanup = time(nullptr);
 
@@ -4053,6 +4928,8 @@ int main(int argc, char* argv[]) {
         // the log still gets trimmed while paused and otherwise quiet.
         check_log_size();
         update_disk_state();
+        trace_watch();
+        trace_flush_reports(false);
 
         if (_reload) {
             _reload = 0;
@@ -4065,6 +4942,8 @@ int main(int argc, char* argv[]) {
             open_log();
             crash_prepare();
             log_config();
+            if (_cfg.track_wakeups && _cfg.spinup_trace) trace_start();
+            else                                         trace_stop();
             fan_fd = init_fanotify();
             if (fan_fd < 0) {
                 log_err("fanotify re-init failed. Exiting.");
@@ -4127,6 +5006,7 @@ int main(int argc, char* argv[]) {
     flush_stats(true);
     flush_wakeups(true);
     flush_spinup(true);
+    trace_stop();
     unlink(RUNNING_MARKER.c_str());
     unlink(PAUSE_STATE.c_str());
     close(fan_fd);

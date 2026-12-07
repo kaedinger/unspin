@@ -20,6 +20,7 @@
 
 <CHANGES>
 ### next
+- feat: a kernel trace records what woke each disk, in /var/log/unspin-spinup-trace.log
 - fix: the release channel switch escapes the version numbers it shows
 
 ### 2026.11.28.62996-beta

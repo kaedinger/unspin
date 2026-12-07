@@ -10,7 +10,7 @@ PKG_DIR  := pkg
 BUILD    := build/$(PLUGIN)-$(VERSION)
 
 CXX      := g++
-CXXFLAGS := -O2 -Wall -std=c++17
+CXXFLAGS := -O2 -Wall -std=c++17 -pthread
 
 .PHONY: all build-daemon package clean update-plg update-plg-hash install-local
 
