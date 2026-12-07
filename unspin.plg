@@ -19,6 +19,9 @@
 >
 
 <CHANGES>
+### next
+- fix: the release channel switch escapes the version numbers it shows
+
 ### 2026.11.28.62996-beta
 - fix: Disk Spin-ups no longer shows a path from another program when Unwake passed the request on
 - feat: Disk Spin-ups names the program behind a request Unwake passed on, for example the SMB user and client (needs an Unwake version that lists its waiting requests)
