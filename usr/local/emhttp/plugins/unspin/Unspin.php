@@ -447,10 +447,12 @@ if ($uw_installed || $uw_hint):
       <input type="button" value="Reset Spin-ups" onclick="hfResetWakeups()">
     </div>
     <div class="hf-help">How often spun-down array disks were spun up: today, average per day and in total, and the cause of the last spin-up. Click the line for the numbers per disk, each with its most frequent cause. Which program, container, VM or SMB client spun up each disk is shown in <em>Latest Disk Spin-ups</em> further down: the causes with their counts, and the last five spin-ups, or up to 20 with <em>more</em> under a card; hover over one for the full path. The dot before each disk shows whether it is spinning (green) or spun down. A read served from RAM doesn't spin up a disk and isn't counted.
-      <br><em>Listing a directory</em>, <em>looking up a name</em>, <em>reading attributes</em>: the disk spun up for something that opens no file; the program shown was found waiting for the disk. <em>User share (requester not found)</em>: only the user share file system was found waiting, not the program that asked it. <em>Unwake (requester not found)</em>: the same for Unwake; a version of Unwake that lists its waiting requests names the program, for example the SMB user and client.
-      <br><em>Metadata change</em>: nobody waited, but XFS wrote to the disk or parity spun up too, so a change kept in RAM was written out later: file times, attributes, or a new, renamed or deleted file or folder. Backup and sync programs cause these even when no file content changed.
-      <br><em>No file opened</em>: the same as the first, but no waiting program was found. The <a href="https://github.com/kaedinger/unwake" target="_blank" rel="noopener">Unwake</a> plugin keeps the folders of your user shares in RAM, which prevents most of these and the directory listings and name lookups above.
-      <br><em>No I/O seen</em>: a command was sent to the disk itself, like a spin-up from the Main page or a SMART check.
+      <br>The cause comes from the kernel's own record of each spin-up: the first access to the sleeping disk, the program that made it, and for an access through a user share, the program that asked the user share. Nothing is guessed: what the record can't show is listed as <em>not traced</em>, with the reason.
+      <br><em>Written later by the XFS journal</em>, <em>by XFS background work</em>, <em>by write-back</em> or <em>when the file was closed</em>: the disk spun up to store changes made shortly before, like file times, attributes, or a new, renamed or deleted file or folder. The program shown made them; hover to see who else did. Backup and sync programs cause these even when no file content changed.
+      <br>The path is shown for accesses through the <a href="https://github.com/kaedinger/unwake" target="_blank" rel="noopener">Unwake</a> plugin, which lists its requests to spun-down disks. Without Unwake, the program is named, but not the path. Unwake also keeps the folders of your user shares in RAM, which prevents most spin-ups for directory listings and name lookups.
+      <br><em>Drive command</em>: no file was accessed; a command was sent to the drive itself, like a spin-up from the Main page or a SMART check.
+      <br><em>Array driver</em>: the array read or wrote the disk for itself, like a parity check or rebuild, not for a program.
+      <br>Tracing the cause needs Unraid 7.3 or newer. On older versions spin-ups are counted, but their cause is not traced. On encrypted, ZFS or Btrfs disks, some spin-ups are sent by the kernel's own threads and show as not traced.
       <br>Parity is not listed: it spins up when a data disk is written, and that write is listed under the data disk. Pools are not watched.</div>
   </dd>
 </dl>
@@ -531,7 +533,7 @@ if ($uw_installed || $uw_hint):
       <?= opt('yes', $c['TRACK_WAKEUPS'] ?? 'yes', 'Yes') ?>
       <?= opt('no',  $c['TRACK_WAKEUPS'] ?? 'yes', 'No') ?>
     </select>
-    <div class="hf-help">Log and count which program, container, VM or SMB client spins up a spun-down array disk, shown under <strong>Disk Spin-ups</strong> above. Works on every array disk Unspin watches, excluded shares included, and keeps running while Unspin is paused. <strong>Default: Yes.</strong></div>
+    <div class="hf-help">Log and count which program, container, VM or SMB client spins up a spun-down array disk, shown under <strong>Disk Spin-ups</strong> above. Works on every array disk, whatever Unspin watches, and keeps running while Unspin is paused. Tracing the cause needs Unraid 7.3 or newer. <strong>Default: Yes.</strong></div>
   </dd>
 
   <dt class="hf-has-help" onclick="hfToggleHelp(this)">Promotion and Spin-ups</dt>

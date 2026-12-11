@@ -19,6 +19,12 @@
 >
 
 <CHANGES>
+### next
+- feat: Disk Spin-ups names each cause from the kernel's own record of the spin-up, never from a guess; what the record can't show is listed as not traced (needs Unraid 7.3 or newer)
+- feat: with Unwake, Disk Spin-ups shows the path of the request that spun up the disk
+- feat: a disk spun up to store earlier changes (XFS journal, write-back) names the programs that made them
+- feat: the full record of each spin-up is in /var/log/unspin-spinup-trace.log
+
 ### 2026.12.11.38206
 - fix: release channel switch escapes version numbers
 - fix: daemon runs on every x86-64 CPU, also those without AVX2
