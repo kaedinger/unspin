@@ -2525,6 +2525,11 @@ struct TraceReport {
     size_t commit_n = 0;
 };
 static std::vector<TraceReport> _tr_reports;
+static void add_untraced(const std::string& disk, int64_t up_ms, const std::string& why);   // in "Disk wake-ups" below
+
+// Sends seen, none with a request ID: 6.12's send event, or too few sends to
+// tell yet. A spin-up's chain may run through FUSE, so its report waits.
+static bool trace_sends_undecided() { return _tr_sends_seen > 0 && _tr_sends_with_id == 0; }
 
 // Block I/O is traced only on disks that sleep or are spinning up (and until
 // their spin-up is recorded): a handful of events, not the array's traffic.
@@ -2534,9 +2539,11 @@ static void trace_watch() {
     if (_tr_sends_seen >= 50 && _tr_sends_with_id == 0) {
         log_info("Spin-up trace: this kernel's FUSE trace events carry no request ID (" + TRACE_NEEDS +
                  ") - spin-ups are counted, their causes not traced");
+        auto waiting = std::move(_tr_reports);
         _tr_reports.clear();
         trace_stop();
         _tr_off = TRACE_NEEDS;
+        for (const auto& r : waiting) add_untraced(r.disk, r.up_ms, TRACE_NEEDS);
         return;
     }
     std::vector<uint32_t> devs[2];
@@ -3095,10 +3102,19 @@ static bool trace_write_report(TraceReport& r, bool final) {
 
 // Written a few seconds after the spin-up is recorded: the answers the chain
 // needs come when the disk is up. At most TRACE_FINAL_MS later, with what there is.
+// While it's open whether sends carry an ID, a report waits; if the trace stops
+// before that's known, the sends seen carried none.
 static void trace_flush_reports(bool final) {
     auto now = now_ms();
+    bool undecided = trace_sends_undecided();
     for (auto it = _tr_reports.begin(); it != _tr_reports.end();) {
         auto age = now - it->recorded_ms;
+        if (undecided && !final) { ++it; continue; }
+        if (undecided) {
+            add_untraced(it->disk, it->up_ms, TRACE_NEEDS);
+            it = _tr_reports.erase(it);
+            continue;
+        }
         if (!final && age < 3000) { ++it; continue; }
         if (trace_write_report(*it, final || age >= TRACE_FINAL_MS)) it = _tr_reports.erase(it);
         else ++it;
@@ -3217,13 +3233,17 @@ static void record_wakeup(DiskState& d) {
         trace_add_report(std::move(r), d.md_kdev, d.sd_kdev);
         return;
     }
+    add_untraced(d.name, up_ms, _tr_off.empty() ? "kernel trace off" : _tr_off);
+}
+
+// Counted, not explained: why says what the trace couldn't do.
+static void add_untraced(const std::string& disk, int64_t up_ms, const std::string& why) {
     WakeEntry w;
     w.at     = up_ms ? (time_t)(up_ms / 1000) : time(nullptr);
-    w.disk   = d.name;
+    w.disk   = disk;
     w.label  = w.name = "not traced";
-    w.access = _tr_off.empty() ? "kernel trace off" : _tr_off;
-    auto msg = "Spin-up: " + d.name + " - cause not traced: " + w.access;
-    add_wakeup(std::move(w), msg, false);
+    w.access = why;
+    add_wakeup(std::move(w), "Spin-up: " + disk + " - cause not traced: " + why, false);
 }
 
 // ---------------------------------------------------------------------------
