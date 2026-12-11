@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name       "unspin">
   <!ENTITY author     "kaedinger">
-  <!ENTITY version   "2026.12.11.38206">
+  <!ENTITY version   "2026.12.11.46895-beta">
   <!ENTITY launch     "Utilities/Unspin">
   <!ENTITY releaseURL "https://github.com/kaedinger/unspin/releases/latest/download">
   <!ENTITY pluginURL  "&releaseURL;/unspin.plg">
@@ -19,7 +19,7 @@
 >
 
 <CHANGES>
-### next
+### 2026.12.11.46895-beta
 - feat: Disk Spin-ups names each cause from the kernel's own record of the spin-up, never from a guess; what the record can't show is listed as not traced (needs Unraid 7.3 or newer)
 - feat: with Unwake, Disk Spin-ups shows the path of the request that spun up the disk
 - feat: a disk spun up to store earlier changes (XFS journal, write-back) names the programs that made them
