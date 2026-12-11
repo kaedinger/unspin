@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name       "unspin">
   <!ENTITY author     "kaedinger">
-  <!ENTITY version   "2026.12.11.36124">
+  <!ENTITY version   "2026.12.11.38206">
   <!ENTITY launch     "Utilities/Unspin">
   <!ENTITY releaseURL "https://github.com/kaedinger/unspin/releases/latest/download">
   <!ENTITY pluginURL  "&releaseURL;/unspin.plg">
@@ -19,7 +19,7 @@
 >
 
 <CHANGES>
-### 2026.12.11.36124
+### 2026.12.11.38206
 - fix: release channel switch escapes version numbers
 - fix: daemon runs on every x86-64 CPU, also those without AVX2
 - fix: for a request Unwake passed on, Disk Spin-ups shows that request's own path
