@@ -32,6 +32,12 @@ jobs:
       - name: Compile unspind
         run: make build-daemon
 
+      # the daemon must start on every x86-64 CPU
+      - name: Check the CPU level
+        run: |
+          readelf -n usr/local/sbin/unspind | grep -i 'isa needed' || true
+          ! readelf -n usr/local/sbin/unspind | grep -qE 'x86-64-v[234]'
+
       - name: Build TXZ package
         run: make package VERSION=$VER
 
