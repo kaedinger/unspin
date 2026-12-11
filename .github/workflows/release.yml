@@ -29,14 +29,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      # in Ubuntu's plain image, not the runner's own (see the script)
       - name: Compile unspind
-        run: make build-daemon
+        run: bash .github/build-daemon.sh
 
       # the daemon must start on every x86-64 CPU
       - name: Check the CPU level
-        run: |
-          readelf -n usr/local/sbin/unspind | grep -i 'isa needed' || true
-          ! readelf -n usr/local/sbin/unspind | grep -qE 'x86-64-v[234]'
+        run: bash .github/check-cpu-level.sh
 
       - name: Build TXZ package
         run: make package VERSION=$VER
