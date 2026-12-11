@@ -2882,14 +2882,21 @@ static bool trace_write_report(TraceReport& r, bool final) {
     // The drive's first data request is what spun it up. The md I/O it belongs to
     // (the same sectors: md's device sits on the drive's first partition) is the
     // cause. md answers some reads without the drive: those come first but don't count.
+    // A cache flush has no sectors: md passes an I/O's PREFLUSH on to the drive as
+    // a flush of its own, in the same thread, before the I/O's data. So the first
+    // md I/O with PREFLUSH is the cause (rwbs "F..."; md's I/O is never a bare flush).
     long wi = -1;   // the waking md I/O, -1: none
+    bool flush = false;
     if (r.raw.tid) {
         unsigned long long rs = 0, rn = 0;
         auto p = r.raw.where.find("() ");
         bool ok = p != std::string::npos && sscanf(r.raw.where.c_str() + p + 3, "%llu + %llu", &rs, &rn) == 2;
+        flush = ok && rn == 0 && r.raw.rwbs.find_first_of("RWD") == std::string::npos;
         o << "  drive's first data request: " << tr_time(r.raw.us) << " " << tr_who(r.raw.tid, r.raw.comm) << " "
-          << r.raw.rwbs << " " << (ok ? "sector " + std::to_string(rs) + " + " + std::to_string(rn) : r.raw.where) << "\n";
-        for (size_t i = 0; ok && i < r.bios.size(); ++i) {
+          << r.raw.rwbs << " " << (flush ? "a cache flush" : ok ? "sector " + std::to_string(rs) + " + " + std::to_string(rn) : r.raw.where) << "\n";
+        for (size_t i = 0; flush && i < r.bios.size(); ++i)
+            if (r.bios[i].us <= r.raw.us && r.bios[i].rwbs.compare(0, 1, "F") == 0) { wi = (long)i; break; }
+        for (size_t i = 0; ok && !flush && i < r.bios.size(); ++i) {
             const auto& b = r.bios[i];
             unsigned long long bs = 0, bn = 0;
             if (b.us > r.raw.us || sscanf(b.where.c_str(), "%llu + %llu", &bs, &bn) != 2) continue;
@@ -2900,12 +2907,17 @@ static bool trace_write_report(TraceReport& r, bool final) {
             if (!served) { wi = (long)i; break; }
         }
     }
+    // before a flush, md may still hold earlier writes back: they didn't reach the drive first
     for (long i = 0; i < wi; ++i)
-        o << "  answered without the drive: " << tr_time(r.bios[i].us) << " " << tr_who(r.bios[i].tid, r.bios[i].comm)
+        o << (flush ? "  before it, not the first to reach the drive: " : "  answered without the drive: ")
+          << tr_time(r.bios[i].us) << " " << tr_who(r.bios[i].tid, r.bios[i].comm)
           << " " << r.bios[i].rwbs << " " << r.bios[i].where << "\n";
 
     if (wi < 0) {
-        if (r.raw.tid) {   // not for the file system's I/O: the drive itself, or md's own work
+        if (flush) {   // the thread that sent a flush only carried it (kblockd)
+            o << "  no file system I/O with PREFLUSH came before it\n";
+            not_traced("a cache flush, not for the file system's I/O");
+        } else if (r.raw.tid) {   // not for the file system's I/O: the drive itself, or md's own work
             const auto& f = r.raw;
             if (!r.bios.empty()) o << "  it belongs to none of the file system's I/O\n";
             TraceWho w;
