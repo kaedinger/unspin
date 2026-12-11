@@ -1549,8 +1549,11 @@ struct Suspect {
     bool        smb   = false;  // user and client are looked up only if it's the culprit
     pid_t       smb_pid = 0;    // the smbd process to look up
     bool        via_shfs = false;     // shfs (/mnt/user) accessed the disk; the requester is looked up
+    bool        via_unwake = false;   // so did Unwake, which also lists who asked
     int64_t     shfs_tried_ms = 0;    // last lookup attempt
-    int         blocked_rank = 0;     // found waiting during the spin-up: 3 disk path, 2 user share path, 1 shfs
+    // found waiting during the spin-up: 4 Unwake request for this disk, 3 disk path,
+    // 2 user share path, 1 shfs or Unwake
+    int         blocked_rank = 0;
 };
 
 struct DiskState {
@@ -1983,6 +1986,15 @@ static Suspect describe_process(pid_t pid) {
         s.via_shfs = s.from_shfs = true;
         return s;
     }
+    // Unwake, a FUSE layer over /mnt/user, passes requests on like shfs. The
+    // files it holds open are its clients', so they don't say who asked; its
+    // list of waiting requests does (see unwake_requests).
+    if (comm == "unwaked") {
+        s.label = "Unwake (requester not found)";
+        s.name  = "Unwake";
+        s.via_shfs = s.from_shfs = s.via_unwake = true;
+        return s;
+    }
     if (comm == "nfsd") { s.label = "NFS (client unknown)"; s.name = "NFS"; return s; }
     // A script, or a program a script started: cache_dirs runs find under timeout.
     if (auto sc = script_name(pid); !sc.empty()) { s.label = s.name = sc; return s; }
@@ -2011,14 +2023,113 @@ static void resolve_smb(Suspect& s) {
     pclose(p);
 }
 
+// Unwake (a FUSE layer over /mnt/user) lists the requests that have waited a
+// second or more for an answer, with the thread that sent each one: the kernel
+// tells only the FUSE server who asked. The file exists only while Unwake runs
+// and has such requests; without Unwake nothing here changes. Format: a header
+// "unwake-inflight 1 PID" (PID: unwaked), then one line per request:
+// caller thread id TAB start (epoch ms) TAB operation TAB route TAB disk
+// mountpoint ("/mnt/disk2", may be empty) TAB path below /mnt/user ("/share/...").
+// Route "direct": it can wake only its disk. "shfs": shfs looks the path up on
+// every disk that has the folder, so it can wake any of them; its disk, if
+// given, is the one disk that holds the folder.
+static const std::string UNWAKE_INFLIGHT = "/var/run/unwaked.inflight";
+
+struct UnwakeRequest {
+    pid_t tid = 0; int64_t start_ms = 0; std::string op, route, branch, rel;
+    // whether it can have woken the disk mounted at mount
+    bool can_wake(const std::string& mount) const { return branch == mount || route != "direct"; }
+};
+
+static std::vector<UnwakeRequest> unwake_requests() {
+    std::vector<UnwakeRequest> out;
+    auto text = read_file(UNWAKE_INFLIGHT);
+    if (text.empty()) return out;
+    std::istringstream in(text);
+    std::string line, magic;
+    int  version = 0;
+    long upid    = 0;
+    std::getline(in, line);
+    std::istringstream h(line);
+    if (!(h >> magic >> version >> upid) || magic != "unwake-inflight" || version != 1 || upid <= 0) return out;
+    // left behind by an Unwake that's gone
+    if (read_first_line("/proc/" + std::to_string(upid) + "/comm") != "unwaked") return out;
+    while (std::getline(in, line)) {
+        std::string f[5];
+        size_t p = 0;
+        bool ok = true;
+        for (auto& x : f) {
+            auto t = line.find('\t', p);
+            if (t == std::string::npos) { ok = false; break; }
+            x = line.substr(p, t - p);
+            p = t + 1;
+        }
+        if (!ok) continue;
+        UnwakeRequest r;
+        r.tid      = (pid_t)atol(f[0].c_str());
+        r.start_ms = atoll(f[1].c_str());
+        r.op       = f[2];
+        r.route    = f[3];
+        r.branch   = f[4];
+        r.rel      = line.substr(p);   // the rest: a path may hold a tab
+        if (r.tid > 0 && !r.rel.empty() && r.rel[0] == '/') out.push_back(std::move(r));
+    }
+    return out;
+}
+
+// What an Unwake request does, in the words of the spin-up line.
+static std::string unwake_access(const std::string& op) {
+    static const std::unordered_map<std::string, std::string> OPS = {
+        {"lookup", "looking up a name"},         {"getattr", "reading attributes"},
+        {"setattr", "changing attributes"},      {"opendir", "listing a directory"},
+        {"readdir", "listing a directory"},      {"open", "opening"},
+        {"read", "reading"},                     {"create", "writing"},
+        {"write", "writing"},                    {"fsync", "writing"},
+        {"fallocate", "writing"},                {"copy_file_range", "writing"},
+        {"readlink", "reading"},
+        {"mkdir", "creating a folder"},          {"mknod", "creating"},
+        {"symlink", "creating"},                 {"link", "creating"},
+        {"unlink", "deleting"},                  {"rmdir", "deleting"},
+        {"rename", "renaming"},                  {"getxattr", "reading extended attributes"},
+        {"listxattr", "reading extended attributes"}, {"setxattr", "writing extended attributes"},
+        {"removexattr", "writing extended attributes"},
+    };
+    auto it = OPS.find(op);
+    return it == OPS.end() ? "accessing" : it->second;
+}
+
+// The process a thread belongs to (FUSE names the calling thread).
+static pid_t thread_group(pid_t tid) {
+    std::ifstream f("/proc/" + std::to_string(tid) + "/status");
+    std::string line;
+    while (std::getline(f, line))
+        if (line.rfind("Tgid:", 0) == 0) return (pid_t)atol(line.c_str() + 5);
+    return 0;
+}
+
 // Containers, VMs and SMB clients mostly use /mnt/user, so the process that
-// touches the disk is shfs. The real requester holds the same file open as
-// /mnt/user/... (or /mnt/user0/...): during a spin-up it waits ~11 s in its
-// read, so a scan of open files finds it. Tried at most once a second per
-// suspect while the disk sleeps or wakes, and once more before recording.
+// touches the disk is shfs (or Unwake). With Unwake, its list of waiting
+// requests names the requester. Otherwise the real requester holds the same
+// file open as /mnt/user/... (or /mnt/user0/...): during a spin-up it waits
+// ~11 s in its read, so a scan of open files finds it. Tried at most once a
+// second per suspect while the disk sleeps or wakes, and once more before recording.
 static void resolve_shfs(Suspect& s, const DiskState& d) {
     s.shfs_tried_ms = now_ms();
     auto rel = s.path.substr(d.mount.size());
+    if (s.via_unwake)
+        for (const auto& r : unwake_requests()) {
+            if (r.rel != rel || !r.can_wake(d.mount)) continue;
+            auto pid = thread_group(r.tid);
+            if (pid <= 0) continue;
+            auto u    = describe_process(pid);
+            s.label   = u.label;
+            s.name    = u.name;
+            s.detail  = u.detail;
+            s.smb     = u.smb;
+            s.smb_pid = u.smb_pid;
+            s.via_shfs = s.via_unwake = false;
+            return;
+        }
     const std::string targets[] = {"/mnt/user" + rel, "/mnt/user0" + rel};
     // Inside a container the kernel shows the container's own path for an open
     // file (/downloads/... for /mnt/user/qbittorrent/...): match the last two
@@ -2046,7 +2157,11 @@ static void resolve_shfs(Suspect& s, const DiskState& d) {
             auto n = readlink((fd_dir + "/" + fe->d_name).c_str(), link, sizeof(link) - 1);
             if (n <= 0) continue;
             link[n] = '\0';
-            if (targets[0] == link || targets[1] == link || ends_with_tail(link, (size_t)n)) { found = pid; break; }
+            if (targets[0] == link || targets[1] == link || ends_with_tail(link, (size_t)n)) {
+                // Unwake holds its clients' files as /mnt/user/... too
+                if (read_first_line("/proc/" + std::string(pe->d_name) + "/comm") != "unwaked") found = pid;
+                break;
+            }
         }
         closedir(fds);
     }
@@ -2058,7 +2173,7 @@ static void resolve_shfs(Suspect& s, const DiskState& d) {
     s.detail   = r.detail;
     s.smb      = r.smb;
     s.smb_pid  = r.smb_pid;
-    s.via_shfs = false;
+    s.via_shfs = s.via_unwake = false;
 }
 
 // Each lookup scans every open file on the system, so it only runs while it can
@@ -2118,6 +2233,13 @@ static BlockedOp blocked_op(const std::string& proc_dir) {
         {"lookup_open", "looking up a name"},         {"lookup_one_qstr_excl", "looking up a name"},
         {"xfs_dir_lookup", "looking up a name"},      {"fuse_lookup", "looking up a name"},
         {"vfs_getxattr", "reading extended attributes"}, {"__vfs_getxattr", "reading extended attributes"},
+        {"vfs_listxattr", "reading extended attributes"},
+        {"vfs_setxattr", "writing extended attributes"}, {"__vfs_setxattr", "writing extended attributes"},
+        {"__vfs_setxattr_locked", "writing extended attributes"},
+        {"vfs_removexattr", "writing extended attributes"},
+        {"notify_change", "changing attributes"},     {"vfs_mkdir", "creating a folder"},
+        {"vfs_unlink", "deleting"},                   {"vfs_rmdir", "deleting"},
+        {"vfs_rename", "renaming"},
         {"vfs_getattr", "reading attributes"},        {"vfs_getattr_nosec", "reading attributes"},
         {"vfs_statx", "reading attributes"},
         {"vfs_read", "reading"},                      {"filemap_read", "reading"},
@@ -2222,6 +2344,12 @@ static void scan_blocked(DiskState& d) {
         auto op   = blocked_op(dir);
         auto comm = read_first_line(dir + "/comm");
         if (comm == "shfs" && op.kind == "fuse") op = {};   // shfs serving, not asking
+        // Unwake holds its clients' files open: none of them is what it waits for
+        bool unwake = comm == "unwaked";
+        if (unwake) {
+            where.clear();
+            rank = op.kind.empty() ? 0 : 1;
+        }
         // shfs serves every disk and pool, so it always has some of them open
         if (!rank && (!elsewhere || comm == "shfs")) rank = op.kind == "fuse" ? 2 : op.kind == "disk" ? 1 : 0;
         if (!rank) {
@@ -2245,7 +2373,38 @@ static void scan_blocked(DiskState& d) {
         if (d.blocked.size() < SUSPECTS_MAX) d.blocked.push_back(std::move(s));
     }
     closedir(proc);
+    // A program waiting for a FUSE answer isn't in uninterruptible sleep, so the
+    // scan above misses it; Unwake lists those it serves. Requests for this
+    // disk count most; requests shfs looks up on every disk count for any disk
+    // that starts spinning up while they wait.
+    int skipped = 0;
+    for (const auto& r : unwake_requests()) {
+        bool here = r.branch == d.mount;
+        if (!r.can_wake(d.mount) || (!here && d.io_at_ms && r.start_ms < d.io_at_ms - 3000)) {
+            ++skipped;
+            continue;
+        }
+        auto pid = thread_group(r.tid);
+        if (pid <= 0) continue;
+        int  rank = here ? 4 : 2;
+        // "/": an open file whose path Unwake can't resolve any more
+        auto path = r.rel == "/" ? std::string() : (here ? d.mount : std::string("/mnt/user")) + r.rel;
+        auto s    = describe_process(pid);
+        s.at_ms   = s.last_ms = d.blocked_scan_ms;
+        s.access  = unwake_access(r.op);
+        s.path    = path;
+        s.blocked_rank = rank;
+        seen += " " + read_first_line("/proc/" + std::to_string(pid) + "/comm") + "(" + std::to_string(pid) +
+                ") " + s.access + (path.empty() ? "" : " " + qpath(path)) + " via Unwake";
+        auto old = std::find_if(d.blocked.begin(), d.blocked.end(), [&](const Suspect& b) { return b.pid == pid; });
+        if (old != d.blocked.end()) {
+            if (old->blocked_rank < rank) *old = std::move(s);
+        } else if (d.blocked.size() < SUSPECTS_MAX) {
+            d.blocked.push_back(std::move(s));
+        }
+    }
     if (seen.empty()) seen = " nothing of this disk";
+    if (skipped) seen += " (" + std::to_string(skipped) + " Unwake request(s) for other disks)";
     if (seen != d.blocked_logged)
         log_debug(d.name + " spinning up, waiting:" + seen + (others.empty() ? "" : " - also waiting:" + others));
     d.blocked_logged = seen;
@@ -2416,10 +2575,13 @@ static void record_wakeup(DiskState& d) {
         w.name  = "no I/O";
         msg += " - no I/O seen (spin-up command, SMART or similar)";
     }
+    // shfs and Unwake only pass requests on: once the requester is known, theirs
+    // are most likely its own requests on the way to the disk
+    bool requester_known = pick && !pick->via_shfs;
     std::vector<std::string> others;
     for (const auto* list : {&suspects, &blocked})
         for (const auto& s : *list)
-            if (&s != pick && (!pick || s.label != pick->label) &&
+            if (&s != pick && (!pick || s.label != pick->label) && !(requester_known && s.via_shfs) &&
                 std::find(others.begin(), others.end(), s.label) == others.end())
                 others.push_back(s.label);
     for (const auto& o : others) w.also += (w.also.empty() ? "" : ", ") + o;
