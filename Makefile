@@ -10,7 +10,8 @@ PKG_DIR  := pkg
 BUILD    := build/$(PLUGIN)-$(VERSION)
 
 CXX      := g++
-CXXFLAGS := -O2 -Wall -std=c++17
+# every x86-64 CPU: the build host's compiler may default to a higher level
+CXXFLAGS := -O2 -Wall -std=c++17 -march=x86-64 -mtune=generic
 
 .PHONY: all build-daemon package clean update-plg update-plg-hash install-local
 

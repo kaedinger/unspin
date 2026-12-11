@@ -19,6 +19,8 @@
 >
 
 <CHANGES>
+### next
+- fix: the daemon runs on every x86-64 CPU, also those without AVX2
 ### 2026.11.25.54993
 - feat: quick link to Unwake at the top right of the settings page, with its name next to the icon
 - fix: Promote now "when the disks spin up" no longer spins up a disk to look up the folder
