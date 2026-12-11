@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name       "unspin">
   <!ENTITY author     "kaedinger">
-  <!ENTITY version   "2026.11.28.62996-beta">
+  <!ENTITY version   "2026.12.11.38206">
   <!ENTITY launch     "Utilities/Unspin">
   <!ENTITY releaseURL "https://github.com/kaedinger/unspin/releases/latest/download">
   <!ENTITY pluginURL  "&releaseURL;/unspin.plg">
@@ -24,11 +24,12 @@
 - feat: with Unwake, Disk Spin-ups shows the path of the request that spun up the disk
 - feat: a disk spun up to store earlier changes (XFS journal, write-back) names the programs that made them
 - feat: the full record of each spin-up is in /var/log/unspin-spinup-trace.log
-- fix: the release channel switch escapes the version numbers it shows
 
-### 2026.11.28.62996-beta
-- fix: Disk Spin-ups no longer shows a path from another program when Unwake passed the request on
-- feat: Disk Spin-ups names the program behind a request Unwake passed on, for example the SMB user and client (needs an Unwake version that lists its waiting requests)
+### 2026.12.11.38206
+- fix: release channel switch escapes version numbers
+- fix: daemon runs on every x86-64 CPU, also those without AVX2
+- fix: for a request Unwake passed on, Disk Spin-ups shows that request's own path
+- feat: Disk Spin-ups names the program behind a request Unwake passed on
 - feat: Disk Spin-ups names writes of extended attributes, attribute changes, creating, deleting and renaming
 
 ### 2026.11.25.54993
