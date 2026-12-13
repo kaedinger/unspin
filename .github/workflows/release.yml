@@ -12,6 +12,8 @@ env:
 
 permissions:
   contents: write
+  id-token: write       # build provenance: signed by GitHub for this workflow run
+  attestations: write
 
 jobs:
   build:
@@ -39,6 +41,15 @@ jobs:
 
       - name: Build TXZ package
         run: make package VERSION=$VER
+
+      # anyone can check that a release was built here, from the tagged commit:
+      # gh attestation verify unspin-VER-x86_64-1.txz --repo kaedinger/unspin
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            pkg/unspin-${{ github.ref_name }}-x86_64-1.txz
+            usr/local/sbin/unspind
 
       - name: Update .plg version
         run: make update-plg VERSION=$VER
