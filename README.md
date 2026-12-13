@@ -98,6 +98,16 @@ To install the beta directly:
 plugin install https://raw.githubusercontent.com/kaedinger/unspin/channel/unspin.plg
 ```
 
+### Checking a release
+
+Every release's package and `unspind` carry a build provenance attestation, signed by GitHub: it says which workflow run built them, from which commit. To check a downloaded package (needs the GitHub CLI):
+
+```bash
+gh attestation verify unspin-VERSION-x86_64-1.txz --repo kaedinger/unspin
+```
+
+The commit it names is the source to read.
+
 ---
 
 ## Project Structure
