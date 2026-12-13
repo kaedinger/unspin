@@ -2789,6 +2789,14 @@ static bool mark_for_spinup(const std::string& path, const PromoteDecision& dec,
     return true;
 }
 
+// A dry run moves nothing, so the next read finds no copy on the pool, evaluates
+// the file again and reaches the same decision. Each file's "Would promote" is
+// logged once (again if its destination changes, the file is replaced, a SIGHUP
+// comes, or the line is older than the rule 3 window); the repeats go to the
+// debug log.
+struct DryRunLogged { std::string dst; ino_t ino = 0; time_t at = 0; };
+static std::unordered_map<std::string, DryRunLogged> _dry_run_logged;  // path -> line logged
+
 // holder gets "comm(pid)" for in_use, which the caller logs.
 static Handover promote_file(const std::string& src, int64_t size, const std::string& pool,
                              const PromoteDecision& dec, int total_reads, std::string& holder) {
@@ -2796,8 +2804,19 @@ static Handover promote_file(const std::string& src, int64_t size, const std::st
     auto tag = access_tag(total_reads, true);
 
     if (_cfg.dry_run) {
-        log_info("[" + dec.rule + "] [DRY RUN] Would promote " +
-                 qpath(src) + " -> " + dst + " (" + human_size(size) + ") - " + dec.reason + tag);
+        auto msg = "[" + dec.rule + "] [DRY RUN] Would promote " +
+                   qpath(src) + " -> " + dst + " (" + human_size(size) + ") - " + dec.reason + tag;
+        struct stat st;
+        auto ino = lstat(src.c_str(), &st) == 0 ? st.st_ino : 0;
+        auto now = time(nullptr);
+        auto it = _dry_run_logged.find(src);
+        if (it == _dry_run_logged.end() || it->second.dst != dst || it->second.ino != ino ||
+            now - it->second.at >= (time_t)_cfg.large_long_window_hours * 3600) {
+            log_info(msg);
+            _dry_run_logged[src] = {dst, ino, now};
+        } else {
+            log_debug(msg);
+        }
         return Handover::done;
     }
 
@@ -3197,6 +3216,10 @@ static void maybe_cleanup() {
             continue;
         }
         ++it;
+    }
+    for (auto it = _dry_run_logged.begin(); it != _dry_run_logged.end(); ) {
+        if (it->second.at < cutoff) it = _dry_run_logged.erase(it);
+        else                        ++it;
     }
 
     log_info("Access map cleanup: " + std::to_string(before) + " -> " +
@@ -4072,6 +4095,7 @@ int main(int argc, char* argv[]) {
             }
             pfd.fd = fan_fd;
             _atime_warned.clear();
+            _dry_run_logged.clear();   // dry run may be on again: log each file once more
             check_pool_atime();
             if (_cfg.promote_on_spinup == "no") {   // requested promotions stay
                 auto n = 0;
