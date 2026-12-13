@@ -3711,8 +3711,10 @@ static void handle_event(const std::string& path, EvType ev) {
 
     if (rec.promoted) {
         // Verify the hot copy still exists - it may have been deleted and the file put back.
+        // A dry run leaves no copy: its "Would promote" counts as done until the
+        // hourly cleanup drops the record.
         auto dst = resolve_destination(path);
-        if (access(dst.c_str(), F_OK) == 0) {
+        if (_cfg.dry_run || access(dst.c_str(), F_OK) == 0) {
             if (ev == EvType::Read || ev == EvType::Open)
                 log_debug("[already hot] " + qpath(path) + access_tag(rec.total_reads, true));
             return;
