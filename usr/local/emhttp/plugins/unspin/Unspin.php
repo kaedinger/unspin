@@ -137,6 +137,15 @@ dt.hf-has-help {
   margin-top: 5px;
   border-color: #ccc;
 }
+/* A long help text (Cache to Array): wider than the short ones and not justified, so it reads as paragraphs and
+   not as a tall narrow column. hfToggleHelp() opens every help text to its full height, so nothing is cut. */
+.hf-help.hf-help-long {
+  max-width: min(100%, 92ch);
+  text-align: left;
+}
+.hf-help-long p { margin: 0 0 0.8em; text-align: left; }
+.hf-help-long p:last-child { margin-bottom: 0; }
+.hf-fit-more { display: block; opacity: 0.75; font-size: 0.9em; }
 
 #hf-toggle-btn, #hf-apply-btn {
   width: var(--hf-col) !important;
@@ -395,6 +404,67 @@ if ($uw_installed || $uw_hint):
     <button type="button" id="hf-toggle-btn" onclick="hfDaemonToggle()">
       <?= $is_running ? 'Stop Unspin' : 'Start Unspin' ?>
     </button>
+  </dd>
+
+<?php $fit = fit_check_state(); $fit_rule = '1 to ' . (int)($fit['threshold'] ?? 10); ?>
+  <dt class="hf-has-help" onclick="hfToggleHelp(this)">Cache to Array</dt>
+  <dd>
+    <div id="hf-fit-line">
+<?php if (!$fit): ?>
+      Not calculated: <?= $is_running ? 'Unspin has not written it yet. It does within a minute once the array is started and its scan paths are mounted.' : 'Unspin is not running. It calculates this when it starts.' ?>
+<?php elseif ($fit['state'] === 'unknown'): ?>
+      Not calculated: <?= htmlspecialchars($fit['why'] ?? '') ?>.
+<?php else: ?>
+      <?php if ($fit['state'] === 'worse'): ?><i class="fa fa-exclamation-triangle orange-text" aria-hidden="true"></i> <?php endif; ?><strong>1 to <?= (int)$fit['n'] ?></strong>:
+      <?= htmlspecialchars(preg_replace('/: 1 to \d+$/', '', $fit['numbers'] ?? '')) ?>.
+      <?= htmlspecialchars($fit['verdict'] ?? '') ?>
+<?php endif; ?>
+      <span class="hf-fit-more">Click <em>Cache to Array</em> for the reasons and the exceptions.</span>
+    </div>
+    <div class="hf-help hf-help-long">
+      <p><strong>What this is.</strong> One division, done by Unspin when it starts and again when the disks or the pools change.
+      <br>The sizes of the array's data disks are added up. Parity is left out. Source: Unraid's own disk list, the sizes the Main page shows.
+      <br>That sum is divided by the size of the pools Unspin promotes to: the pools of the shares ticked under <strong>Detected Shares</strong>.
+      <br>The result is written "1 to N": 1 part cache to N parts array, N rounded to a whole number.
+      <br>Ex. 8 data disks of 12 TB and one pool of 1 TB: 96 divided by 1, so 1 to 96. You can redo it by hand from the Main page in a minute.</p>
+
+      <p><strong>What it says.</strong> At <?= $fit_rule ?> or better: keeping read files on the cache can let disks sleep.
+      <br>Worse than <?= $fit_rule ?>: on this server the cache mainly receives new files at full write speed, and keeping read files on it is unlikely to let disks sleep.
+      <br>When it is worse, Unspin sends one Unraid notification (a warning), also in a dry run, because that is where a new install starts. It is sent again only when N changes.
+      <br>At <?= $fit_rule ?> or better no notification is sent: there is nothing to act on, and this line shows the numbers.</p>
+
+      <p><strong>Why the ratio matters.</strong> A disk sleeps only when everything that is read from it sits on the cache, for as long as promoted files stay there (until the Mover moves them back, depending on its own settings).
+      <br>One file read from the array keeps its disk awake. A cache that holds 99 of the 100 files read from a disk saves that disk nothing.
+      <br>Data that is spread over the disks is read on all of them. So the cache has to hold whole disks' worth of read files, not a part of each.
+      <br>How much that is grows with the array, which is why the two sizes are compared.</p>
+
+      <p><strong>Why sizes and not measurements.</strong> It is a first check, before any tuning. It needs no observation period, and anyone can check the two numbers.
+      <br>It is deliberately rough. Each shortcut, and the direction it errs in:
+      <br>&bull; Disk sizes, not used space. Half-empty disks hold less than the ratio assumes: the server is better off than shown.
+      <br>&bull; All of the array, not what is really read. Where only a small part is ever read, the server is better off than shown. Where nearly everything is read, it is as shown.
+      <br>&bull; Pool size, not what Unspin may use of it. Other content on the pool and <strong>Pool Fill Limits</strong> leave less: the server is worse off than shown.
+      <br>&bull; N is rounded. 1 to 10.4 shows as 1 to 10 and counts as 1 to 10.</p>
+
+      <p><strong>Where <?= $fit_rule ?> comes from.</strong> It is a rule of thumb, not a law.
+      <br>Take the read data as spread evenly over the disks. Then the first disk can sleep once the cache holds (the share of the data that is read while files stay on the cache) divided by (the number of disks) of the data. Every further disk needs as much again.
+      <br>Worked example with round example numbers: 10 data disks of 10 TB, full, so 100 TB. While files stay on the cache, 40 % of it is read: 40 TB, 4 TB on each disk.
+      <br>The first disk sleeps with 4 TB of cache (1 to 25). Half the disks need 20 TB (1 to 5). All ten need 40 TB (1 to 2.5).
+      <br>The same server at 1 to 10 has 10 TB of cache: room for the read files of two disks, and the other eight stay awake.
+      <br>If only 10 % were read, 1 TB per disk: at 1 to 10 all ten disks could sleep, at 1 to 100 just one.
+      <br>So around 1 to 10 the cache starts to cover whole disks on a server that reads a fair part of its data. Far worse than that, it covers none.</p>
+
+      <p><strong>The exceptions.</strong> Each of these is real. What each one changes:
+      <br>&bull; Only a small, recent part is ever read (ex. new episodes, watched once and then left alone). The read share is a few percent, so a ratio far worse than <?= $fit_rule ?> can still let disks sleep. This check cannot see that; <strong>Disk Spin-ups</strong> on this page shows whether disks sleep.
+      <br>&bull; The data is kept on few disks (ex. the rest is empty or an archive nobody opens). Only the disks that are read count. Redo the sum with those disks alone.
+      <br>&bull; A single busy share. If it lies on a few disks, count those disks alone. If it is spread over all disks, nothing changes.
+      <br>&bull; Many small disks or few large ones. The ratio is the same, the steps differ: with many small disks the first ones can sleep with little cache; with few large disks nothing happens until the read files of a whole large disk fit.
+      <br>&bull; Readers that touch every disk whatever the cache holds (ex. a library scan that opens every file, seeding a large collection, a backup job). They keep the disks awake at any ratio. Here even a good ratio fails.
+      <br>&bull; The cache as a landing place for new files. That works at any ratio: writes land on the pool at full speed and the Mover brings them to the array later. This check says nothing against that use.</p>
+
+      <p><strong>What the check does not do.</strong> It stops nothing and blocks nothing.
+      <br>No setting is changed, greyed out or refused because of it.
+      <br>Whether Unspin promotes files stays your choice (<strong>Dry Run Mode</strong>).</p>
+    </div>
   </dd>
 
 <?php $stats = promotion_stats(); ?>

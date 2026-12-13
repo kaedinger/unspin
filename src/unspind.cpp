@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -974,7 +975,7 @@ static std::string mount_source(const std::string& path) {
 // statvfs on a ZFS dataset only counts the dataset's own data (not child
 // datasets or snapshots), so a pool whose shares are child datasets looks
 // nearly empty. Ask zfs instead: "used" of the dataset includes its children.
-static bool zfs_fill_percent(const std::string& path, double& pct) {
+static bool zfs_usage(const std::string& path, double& used_b, double& total_b) {
     auto ds = mount_source(path);
     if (ds.empty() || ds.find('\'') != std::string::npos) return false;
     auto cmd = "zfs get -Hp -o value used,available '" + ds + "' 2>/dev/null";
@@ -984,8 +985,30 @@ static bool zfs_fill_percent(const std::string& path, double& pct) {
     int n = fscanf(p, "%llu %llu", &used, &avail);
     pclose(p);
     if (n != 2 || used + avail == 0) return false;
-    pct = 100.0 * (double)used / (double)(used + avail);
+    used_b  = (double)used;
+    total_b = (double)(used + avail);
     return true;
+}
+
+static bool zfs_fill_percent(const std::string& path, double& pct) {
+    double used, total;
+    if (!zfs_usage(path, used, total)) return false;
+    pct = 100.0 * used / total;
+    return true;
+}
+
+// Used and total bytes of the filesystem at path, counted as disk_fill_percent()
+// does (ZFS: the dataset with its children; else as df). False if unknown.
+static bool disk_usage_bytes(const std::string& path, double& used_b, double& total_b) {
+    struct statfs sf;
+    if (statfs(path.c_str(), &sf) == 0 && (unsigned long)sf.f_type == ZFS_SUPER_MAGIC &&
+        zfs_usage(path, used_b, total_b))
+        return true;
+    struct statvfs sv;
+    if (statvfs(path.c_str(), &sv) != 0  ||  sv.f_blocks == 0) return false;
+    used_b  = (double)(sv.f_blocks - sv.f_bfree) * (double)sv.f_frsize;
+    total_b = used_b + (double)sv.f_bavail * (double)sv.f_frsize;
+    return total_b > 0;
 }
 
 static double disk_fill_percent(const std::string& path) {
@@ -3532,18 +3555,219 @@ static std::string sh_squote(const std::string& s) {
 }
 
 // Raise an entry in Unraid's notification system. importance: normal|warning|alert.
-// No-op when the notify helper is absent (e.g. dev box / not Unraid).
-static void notify_unraid(const char* importance,
+// link: a page of the webGUI the notification opens when clicked ("" = none).
+// False when it was not sent: the notify helper is absent (e.g. dev box / not
+// Unraid), could not be run, or ended with an error.
+static bool notify_unraid(const char* importance,
                           const std::string& subject,
-                          const std::string& description) {
+                          const std::string& description,
+                          const std::string& link = std::string()) {
     static const char* NOTIFY = "/usr/local/emhttp/webGui/scripts/notify";
-    if (access(NOTIFY, X_OK) != 0) return;
+    if (access(NOTIFY, X_OK) != 0) return false;
     std::string cmd = std::string(NOTIFY)
         + " -e 'Unspin' -i " + sh_squote(importance)
         + " -s " + sh_squote(subject)
         + " -d " + sh_squote(description)
+        + (link.empty() ? std::string() : " -l " + sh_squote(link))
         + " > /dev/null 2>&1";
-    if (system(cmd.c_str()) != 0) log_warn("notify failed: " + subject);
+    if (system(cmd.c_str()) != 0) { log_warn("notify failed: " + subject); return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Fit check: the size of the cache against the size of the array
+// ---------------------------------------------------------------------------
+// A first check anyone can redo by hand in a minute, before any tuning: the
+// sizes of the array's data disks added up (Unraid's own disk list, disks.ini:
+// every section with type="Data"; size= is the disk's partition in KiB; parity
+// has type="Parity" and is left out, a slot without a disk has size="0"),
+// divided by the size of the pools Unspin promotes to (the pools of the shares
+// it watches, each sized as the fill limits count it: disk_usage_bytes()).
+// Written "1 to N", cache to array, N rounded to a whole number. Sizes only:
+// no used space, no reads, nothing measured, no observation period. The
+// argument, the direction in which each simplification errs and the exceptions
+// are in the help text of "Cache to Array" on the settings page.
+// Out: FIT_LIVE for the settings page, a log line when the result changes, and
+// one Unraid notification when N is worse than the rule of thumb, also in a
+// dry run (a new install starts in one, and that is when the answer is worth
+// most). Nothing is stopped or blocked by it.
+// No notification while N is at the rule of thumb or better: there is nothing
+// to act on, the page shows the line, and a notification that says "fine" at
+// every install teaches people to dismiss the ones that matter. The exception:
+// after a warning was sent, the change to "at or better" is sent once, at
+// level normal, so the warning does not stay the last word.
+//
+// The one threshold. A rule of thumb, not a law: with the read data spread
+// evenly over N disks, the first disk can sleep once (share of the data read
+// while promoted files stay on the cache) / N of the data is on the cache, and
+// every further disk needs as much again. Ex. 8 disks and half of the data read
+// in that time: 1/16 for the first disk, 1/2 for all eight. At 1 to 10 the cache
+// holds a tenth: enough for the first disk in most such cases; far worse than
+// that, not even for one.
+static constexpr int    FIT_RULE_OF_THUMB_N = 10;
+static constexpr time_t FIT_RECHECK_SEC     = 600;        // pool sizes are read again this often; a changed disks.ini or pool set at once
+static constexpr time_t FIT_RETRY_SEC       = 3600;       // a notification that could not be sent is tried again this often
+static constexpr time_t FIT_MIN_GAP_SEC     = 24 * 3600;  // a size at a rounding edge: at most one notification a day
+static const std::string FIT_LIVE     = "/var/run/unspind.fit";                     // the result, for the settings page
+static const std::string FIT_NOTIFIED = "/boot/config/plugins/unspin/fit-notified"; // N<TAB>state<TAB>epoch of the last notification that was sent
+static const std::string FIT_LINK     = "/Utilities/Unspin";                        // the settings page, as unspin.plg launches it
+
+struct FitCheck {
+    std::string state = "unknown";    // "ok" (at the rule of thumb or better) | "worse" | "unknown"
+    std::string why;                  // unknown: the reason, in plain words
+    int         disks = 0;            // data disks with a size
+    double      array_b = 0, cache_b = 0;
+    std::vector<std::string> pools;   // the pools Unspin promotes to, sorted
+    long        n = 0;                // "1 to n"
+};
+static std::string     _fit_text;           // the last result as logged
+static std::string     _fit_live_written;
+static bool            _fit_live_warned = false;
+static FitCheck        _fit_last;           // the last result
+static std::string     _fit_key;            // data disks, their sum and the pool set it was calculated for
+static time_t          _fit_checked_at = 0;
+static time_t          _fit_tried_at = 0;   // last notification attempt of this run
+static long            _fit_sent_n = -1;    // sent in this run (also when FIT_NOTIFIED could not be written)
+static std::string     _fit_sent_state;     // and whether that was the warning
+
+// The data disks of the array in Unraid's disk list: how many have a size, and the sum. False: the list cannot be read.
+static bool fit_array(const std::string& ini, int& disks, double& bytes) {
+    std::ifstream f(ini);
+    if (!f) return false;
+    disks = 0; bytes = 0;
+    std::string type, size, line;
+    auto flush = [&]() {
+        if (type == "Data") {
+            double kib = 0;
+            try { kib = std::stod(size); } catch (...) { kib = 0; }
+            if (kib > 0) { disks++; bytes += kib * 1024.0; }
+        }
+        type.clear(); size.clear();
+    };
+    while (std::getline(f, line)) {
+        if (!line.empty() && line[0] == '[') { flush(); continue; }
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+        if (k == "type") type = v; else if (k == "size") size = v;
+    }
+    flush();
+    return true;
+}
+
+static FitCheck fit_compute() {
+    FitCheck f;
+    if (!fit_array(DISKS_INI, f.disks, f.array_b)) { f.why = "Unraid's disk list (" + DISKS_INI + ") cannot be read"; return f; }
+    if (f.disks == 0 || f.array_b <= 0) { f.why = "the array has no data disk with a size"; return f; }
+    for (const auto& kv : _pools) f.pools.push_back(kv.first);
+    std::sort(f.pools.begin(), f.pools.end());
+    if (f.pools.empty()) { f.why = "no share that Unspin watches uses a pool, so there is no cache to compare with"; return f; }
+    for (const auto& pool : f.pools) {
+        auto root = MNT_PREFIX + pool;
+        double used = 0, total = 0;
+        if (!is_mounted(root)) { f.cache_b = 0; f.why = "pool " + pool + " is not mounted"; return f; }
+        if (!disk_usage_bytes(root, used, total) || total <= 0) { f.cache_b = 0; f.why = "the size of pool " + pool + " cannot be read"; return f; }
+        f.cache_b += total;
+    }
+    f.n = std::max(1L, std::lround(f.array_b / f.cache_b));   // a cache larger than the array: "1 to 1"
+    f.state = f.n <= FIT_RULE_OF_THUMB_N ? "ok" : "worse";
+    return f;
+}
+
+static std::string fit_pools_text(const FitCheck& f) {
+    std::string out = f.pools.size() == 1 ? "pool " : "pools ";
+    for (size_t i = 0; i < f.pools.size(); i++) out += (i ? ", " : "") + f.pools[i];
+    return out;
+}
+// The sizes and the ratio; the same words in the log, the notification and on the page.
+static std::string fit_numbers(const FitCheck& f) {
+    return "cache " + human_size((int64_t)f.cache_b) + " (" + fit_pools_text(f) + "), array " + human_size((int64_t)f.array_b) +
+           " (" + std::to_string(f.disks) + " data disk" + (f.disks == 1 ? "" : "s") + ", parity left out): 1 to " + std::to_string(f.n);
+}
+static std::string fit_verdict(const FitCheck& f) {
+    auto rule = "1 to " + std::to_string(FIT_RULE_OF_THUMB_N);
+    if (f.state == "ok")
+        return "At " + rule + " or better (a rule of thumb), keeping read files on the cache can let disks sleep.";
+    return "Worse than " + rule + " (a rule of thumb): on this server the cache mainly receives new files at full write speed, "
+           "and keeping read files on it is unlikely to let disks sleep.";
+}
+
+static std::string fit_live_text(const FitCheck& f) {
+    char a[40], c[40];
+    snprintf(a, sizeof a, "%.0f", f.array_b);
+    snprintf(c, sizeof c, "%.0f", f.cache_b);
+    std::string pools;
+    for (size_t i = 0; i < f.pools.size(); i++) pools += (i ? "," : "") + f.pools[i];
+    return "state=" + f.state + "\nthreshold=" + std::to_string(FIT_RULE_OF_THUMB_N) + "\nn=" + std::to_string(f.n) +
+           "\narray_bytes=" + a + "\narray_disks=" + std::to_string(f.disks) + "\ncache_bytes=" + c + "\npools=" + pools +
+           "\nnumbers=" + (f.state == "unknown" ? std::string() : fit_numbers(f)) +
+           "\nverdict=" + (f.state == "unknown" ? std::string() : fit_verdict(f)) + "\nwhy=" + f.why + "\n";
+}
+
+// One notification when N is worse than the rule of thumb; again only when N changes.
+static void fit_notify(const FitCheck& f, time_t now) {
+    if (f.state == "unknown") return;   // nothing calculated: nothing to say
+    long last_n = -1; std::string last_state; long long last_at = 0;
+    {
+        std::istringstream in(read_file(FIT_NOTIFIED));
+        std::string n, at;
+        if (std::getline(in, n, '\t') && std::getline(in, last_state, '\t') && std::getline(in, at)) {
+            try { last_n = std::stol(n); last_at = std::stoll(at); } catch (...) { last_n = -1; last_at = 0; last_state.clear(); }
+        }
+    }
+    if (_fit_sent_n >= 0) { last_n = _fit_sent_n; last_state = _fit_sent_state; }   // this run's own send counts first
+    if (f.n == last_n) return;                               // this N was sent
+    if (f.state == "ok" && last_state != "worse") return;    // nothing to act on and no warning to close
+    if (_fit_tried_at && now - _fit_tried_at < FIT_RETRY_SEC) return;
+    if (last_at > 0 && now >= last_at && now - last_at < FIT_MIN_GAP_SEC) return;
+    _fit_tried_at = now;
+    auto worse = f.state == "worse";
+    auto subject = "Cache to array is 1 to " + std::to_string(f.n) +
+                   (worse ? ": the cache is unlikely to let disks sleep here" : ": the cache can let disks sleep");
+    auto text = "Sizes: " + fit_numbers(f) + ". " + fit_verdict(f) +
+                " Nothing is stopped or changed by this. The reasons and the exceptions: Settings, Unspin, click \"Cache to Array\".";
+    if (!notify_unraid(worse ? "warning" : "normal", subject, text, FIT_LINK)) {
+        // Not remembered as sent: tried again after FIT_RETRY_SEC.
+        log_debug("[fit check] the notification could not be sent; tried again in " + std::to_string((long)(FIT_RETRY_SEC / 60)) + " minutes");
+        return;
+    }
+    _fit_sent_n = f.n; _fit_sent_state = f.state;
+    log_info("[fit check] notification sent (" + std::string(worse ? "warning" : "normal") + "): 1 to " + std::to_string(f.n));
+    if (!write_file_atomic(FIT_NOTIFIED, std::to_string(f.n) + "\t" + f.state + "\t" + std::to_string((long long)now) + "\n"))
+        log_warn("[fit check] could not write " + FIT_NOTIFIED + ": the notification may be sent again after a restart");
+}
+
+// Every periodic pass. Unraid's disk list is read each time (a small file in RAM); the pool sizes are read again when
+// the data disks or the set of pools changed, while nothing could be calculated, and else every FIT_RECHECK_SEC
+// (a ZFS pool is sized by running zfs, which a pass a minute does not need).
+static void fit_check(time_t now, bool force = false) {
+    int disks = 0; double bytes = 0;
+    auto have = fit_array(DISKS_INI, disks, bytes);
+    char sum[48];
+    snprintf(sum, sizeof sum, "%d:%.0f", have ? disks : -1, bytes);
+    std::string key = sum;
+    for (const auto& kv : _pools) key += "\n" + kv.first;
+    if (!force && key == _fit_key && _fit_last.state != "unknown" && now - _fit_checked_at < FIT_RECHECK_SEC &&
+        access(FIT_LIVE.c_str(), F_OK) == 0) {   // a deleted state file is written again
+        fit_notify(_fit_last, now);              // a send that failed is tried again
+        return;
+    }
+    _fit_checked_at = now;
+    _fit_key        = key;
+    _fit_last       = fit_compute();
+    const auto& f = _fit_last;
+    auto text = f.state == "unknown" ? "not calculated: " + f.why : fit_numbers(f) + ". " + fit_verdict(f);
+    if (text != _fit_text) { log_info("[fit check] " + text); _fit_text = text; }
+    auto live = fit_live_text(f);
+    if (live != _fit_live_written || access(FIT_LIVE.c_str(), F_OK) != 0) {
+        if (write_file_atomic(FIT_LIVE, live)) _fit_live_written = live;
+        else if (!_fit_live_warned) {   // said once a run; the write is tried again on every pass
+            _fit_live_warned = true;
+            log_warn("[fit check] could not write " + FIT_LIVE + ": the settings page shows no result until it can be written");
+        }
+    }
+    fit_notify(f, now);
 }
 
 // FAN_MARK_MOUNT watches the entire mount that contains this path.
@@ -4120,6 +4344,7 @@ int main(int argc, char* argv[]) {
             flush_stats();
             flush_wakeups();
             flush_spinup();
+            fit_check(now);
             crash_prepare();   // keeps the crash report's time right across DST changes
         }
     }
@@ -4129,6 +4354,7 @@ int main(int argc, char* argv[]) {
     flush_spinup(true);
     unlink(RUNNING_MARKER.c_str());
     unlink(PAUSE_STATE.c_str());
+    unlink(FIT_LIVE.c_str());    // calculated by a running daemon only
     close(fan_fd);
     log_info("unspind stopped.");
     return 0;

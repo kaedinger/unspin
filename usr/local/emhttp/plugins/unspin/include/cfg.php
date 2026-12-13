@@ -289,6 +289,18 @@ function daemon_running() {
     return daemon_pid() > 0;
 }
 
+// The fit check as the daemon wrote it (/var/run/unspind.fit, key=value lines; see "Fit check" in unspind.cpp):
+// state ok|worse|unknown, n ("1 to n"), threshold, numbers (the sizes and the ratio in words), verdict, why.
+// [] when the daemon has not written it (not running, or a version without the fit check).
+function fit_check_state($file = '/var/run/unspind.fit') {
+    $out = [];
+    foreach (@file($file, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        $eq = strpos($line, '=');
+        if ($eq > 0) $out[substr($line, 0, $eq)] = substr($line, $eq + 1);
+    }
+    return in_array($out['state'] ?? '', ['ok', 'worse', 'unknown'], true) ? $out : [];
+}
+
 // Parse /boot/config/shares/*.cfg -> ['share' => ['use_cache'=>..,'cache_pool'=>..]].
 // Only shares emhttpd lists in shares.ini: a .cfg can outlive its share (same rule as unspind).
 function load_unraid_shares() {

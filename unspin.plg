@@ -19,6 +19,8 @@
 >
 
 <CHANGES>
+### next
+- feat: Cache to Array on the settings page, the size of the cache against the size of the array (1 to N), with one notification when it is worse than 1 to 10
 ### 2026.12.11.38206
 - fix: release channel switch escapes version numbers
 - fix: daemon runs on every x86-64 CPU, also those without AVX2

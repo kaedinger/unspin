@@ -43,6 +43,19 @@ Unspin never spins up a data disk. A file can be read from RAM while its disk is
 
 There's no explicit cold demotion - for now we rely on Unraid's mover or CA's Mover Tuning.
 
+### Cache to array: the fit check
+
+A first check of whether keeping read files on the cache can let disks sleep on this server. One division, done by the daemon when it starts and when the disks or pools change; nothing is measured.
+
+- Array: the sizes of the data disks in Unraid's disk list (`/var/local/emhttp/disks.ini`, sections with `type="Data"`, `size=` in KiB) added up. Parity is left out.
+- Cache: the sizes of the pools Unspin promotes to (the pools of the watched shares), each as the fill limits count it.
+- Result: "1 to N", cache to array, N rounded to a whole number. Ex. 8 data disks of 12 TB and a 1 TB pool: 1 to 96.
+- Verdict: one threshold, 1 to 10, a rule of thumb (`FIT_RULE_OF_THUMB_N` in `src/unspind.cpp`). At 1 to 10 or better, keeping read files on the cache can let disks sleep. Worse: the cache mainly receives new files at full write speed, and keeping read files on it is unlikely to let disks sleep.
+- Where it shows: the line **Cache to Array** on the settings page (its help text carries the argument and the exceptions), one `[fit check]` log line when the result changes, and `/var/run/unspind.fit` (key=value lines, RAM, removed when the daemon stops).
+- Notification: one Unraid notification at level warning when N is worse than 10, also in a dry run. Sent again only when N changes, at most one a day. At 1 to 10 or better none is sent, because there is nothing to act on; the one exception is the change from worse to 1 to 10 or better, sent once at level normal. The N that was sent is kept in `/boot/config/plugins/unspin/fit-notified`; a notification the notify script could not send is not recorded and is tried again after an hour.
+- Not calculated, and no notification: the disk list cannot be read, no data disk has a size, no watched share uses a pool, or a pool is not mounted or reports no size. The page line says which.
+- The check stops and blocks nothing.
+
 ---
 
 ## Features
@@ -59,6 +72,7 @@ There's no explicit cold demotion - for now we rely on Unraid's mover or CA's Mo
 - **Disk spin-ups** - shows which program, container, VM or SMB client spun up a spun-down array disk, with counts per disk and cause and the latest spin-ups. Access through user shares (`shfs`) is traced back to the program that asked for the file. A read served from RAM doesn't spin up a disk and isn't counted; for a directory listing or a name lookup, the program waiting for the disk is shown with what it was doing, or "no file opened" if none was found; a change written out later without a file write (times, attributes, rename, delete) as "metadata change", told apart because XFS writes to the disk or parity spins up too; a command sent to the disk (spin-up, SMART) as "no I/O seen"
 - **Promote now** - promote a folder of a user share (optionally with its subfolders) on request, from the settings page or `rc.unspin promote`: right away, or once its disks spin up anyway
 - **Per-pool fill guard** - each pool gets its own fill % threshold; promotion to that pool stops once it's exceeded
+- **Fit check** - the size of the cache against the size of the array, "1 to N", on the settings page, with one notification when it is worse than 1 to 10 (a rule of thumb): on such a server keeping read files on the cache is unlikely to let disks sleep
 - **Dry-run mode** - logs every decision without moving anything
 - **Exclude patterns** - skip any path substring
 - **Rule toggles** - each rule can be individually enabled or disabled from the settings page
