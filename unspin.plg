@@ -21,6 +21,7 @@
 <CHANGES>
 ### next
 - fix: a file with more than one name (hard links) stays on the array
+- fix: a dry run logs each file's "Would promote" once, not on every read
 
 ### 2026.12.11.38206
 - fix: release channel switch escapes version numbers
