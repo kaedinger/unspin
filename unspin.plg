@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name       "unspin">
   <!ENTITY author     "kaedinger">
-  <!ENTITY version   "2026.12.11.38206">
+  <!ENTITY version   "2026.12.13.83080">
   <!ENTITY launch     "Utilities/Unspin">
   <!ENTITY releaseURL "https://github.com/kaedinger/unspin/releases/latest/download">
   <!ENTITY pluginURL  "&releaseURL;/unspin.plg">
@@ -19,7 +19,7 @@
 >
 
 <CHANGES>
-### next
+### 2026.12.13.83080
 - fix: a file with more than one name (hard links) stays on the array
 - fix: a dry run logs each file's "Would promote" once, not on every read
 - feat: releases carry signed build provenance
