@@ -154,6 +154,7 @@ struct AccessRecord {
     std::string        held_by;                 // that holder, logged once at INFO
     time_t             asleep_logged   = 0;     // sleep period (spundown_at) of the last "not waking it" INFO line
     bool               transfer_logged = false; // "active, deferring" logged at INFO for this deferral
+    bool               links_logged    = false; // "hard-linked, stays on the array" logged at INFO
     bool               retry_asap      = false; // held back by a pause, Mover or rsync: tried again once it's over
 };
 
@@ -1349,6 +1350,8 @@ static Handover move_to_cache(const std::string& src, const std::string& dst, st
 
     struct stat before;
     if (fstat(src_fd, &before) < 0) return end(Handover::failed, "fstat(" + src + "): " + strerror(errno));
+    // A second name made since the caller looked: the next access finds it.
+    if (before.st_nlink != 1) return end(Handover::changed);
     if (access(dst.c_str(), F_OK) == 0) return end(Handover::failed, "destination already exists: " + dst);
 
     // The nameless file goes into the deepest existing folder of dst: same file
@@ -1450,8 +1453,10 @@ static Handover move_to_cache(const std::string& src, const std::string& dst, st
     }
 
     struct stat taken;
+    // A second name made meanwhile would keep the original: it stays.
     auto same = lstat(hidden.c_str(), &taken) == 0 && taken.st_dev == before.st_dev &&
-                taken.st_ino == before.st_ino && fstat(src_fd, &now) == 0 && unchanged(before, now, false);
+                taken.st_ino == before.st_ino && taken.st_nlink == 1 &&
+                fstat(src_fd, &now) == 0 && unchanged(before, now, false);
     auto holder = same ? file_holder(hidden, before.st_dev, before.st_ino) : std::string();
     if (!same || !holder.empty()) {
         // Original first, so the share never misses the file.
@@ -3563,11 +3568,22 @@ static PromoteDecision should_promote(const AccessRecord& rec, int64_t size) {
 // handle_event() (right after a rule fires) and promote_stale_pending() (recovering a
 // promotion that's been stuck pending on a file whose open_count never made
 // it back to zero - see PENDING_PROMOTE_STALE_SEC).
-static void try_promote(const std::string& path, int64_t size, const std::string& sname,
+static void try_promote(const std::string& path, int64_t size, nlink_t links, const std::string& sname,
                          AccessRecord& rec, const PromoteDecision& dec) {
     if (rec.promoted) return;
     rec.pending_promote = false;  // this attempt is the deferred one, too
     rec.retry_asap      = false;
+    // Promotion moves one name. Another name of the file keeps the array copy,
+    // so the file would be stored twice.
+    if (links > 1) {
+        auto msg = "[" + dec.rule + "] Hard-linked (" + std::to_string(links) +
+                   " names), stays on the array: " + qpath(path);
+        if (!rec.links_logged || manual_rule(dec.rule)) { log_info(msg); rec.links_logged = true; }
+        else                                            { log_debug(msg); }
+        if (_spinup.erase(path)) spinup_changed();
+        return;
+    }
+    rec.links_logged = false;
     if (auto running = transfers_running(); !running.empty()) {
         // Stays pending: promote_stale_pending() tries again once it's done.
         auto msg = "[" + dec.rule + "] " + running + " active, deferring: " + path;
@@ -3734,7 +3750,7 @@ static void handle_event(const std::string& path, EvType ev) {
                           path + " (" + human_size(size) + ") - " + dec.reason);
             return;
         }
-        try_promote(path, size, sname, rec, dec);
+        try_promote(path, size, st.st_nlink, sname, rec, dec);
     };
 
     if (ev == EvType::Read) {
@@ -3816,7 +3832,7 @@ static void handle_event(const std::string& path, EvType ev) {
             if (!rec.promoted && rec.pending_promote && rec.open_count == 0 && !rec.held_elsewhere) {
                 PromoteDecision dec = rec.pending_dec;
                 rec.pending_promote = false;
-                try_promote(path, size, sname, rec, dec);
+                try_promote(path, size, st.st_nlink, sname, rec, dec);
             }
         } else {
             // CloseWrite: file was modified - only update open tracking, no promotion.
@@ -3889,7 +3905,7 @@ static void promote_stale_pending() {
                          std::to_string(PENDING_PROMOTE_STALE_SEC / 60) +
                          " min quiet, open_count=" + std::to_string(rec.open_count) +
                          "), promoting anyway: " + path);
-            try_promote(path, (int64_t)st.st_size, sname, rec, dec);
+            try_promote(path, (int64_t)st.st_size, st.st_nlink, sname, rec, dec);
         } else {
             rec.pending_promote = false; // gone, no longer a regular file, or no longer promotable
             rec.retry_asap      = false;
@@ -3998,7 +4014,7 @@ static void promote_marked() {
             rec.pending_dec     = dec;
             return;
         }
-        try_promote(path, (int64_t)st.st_size, sname, rec, dec);
+        try_promote(path, (int64_t)st.st_size, st.st_nlink, sname, rec, dec);
         return;
     }
     // Nothing promoted this pass. If pool space held marks back, the fill
