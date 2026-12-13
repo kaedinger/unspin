@@ -277,6 +277,8 @@ When a file qualifies for promotion, Unspin
 
 A file is never lost, doubled, left half-copied or missing from the share: whatever you do with it during a promotion wins, and Unspin tries again on a later access. Even a crash in the middle of a promotion is recovered on the next start.
 
+A file with more than one name (hard links, as download clients and media managers often make) stays on the array: moving one name would leave the file stored twice.
+
 
 ---
 

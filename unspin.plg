@@ -19,6 +19,9 @@
 >
 
 <CHANGES>
+### next
+- fix: a file with more than one name (hard links) stays on the array
+
 ### 2026.12.11.38206
 - fix: release channel switch escapes version numbers
 - fix: daemon runs on every x86-64 CPU, also those without AVX2
