@@ -64,6 +64,7 @@ There's no explicit cold demotion - for now we rely on Unraid's mover or CA's Mo
 - **Rule toggles** - each rule can be individually enabled or disabled from the settings page
 - **Pause / unpause** - stackable pause locks via `rc.unspin pause <name>` / `unpause <name>` / `toggle`; daemon only resumes when all locks are released (useful for backup tool access)
 - **Live log viewer** - auto-refreshing tail of the last 200 lines in the settings page
+- **Custom Tabs** - a tab of the Custom Tabs plugin that shows the Unspin page gets Unspin's icon in the azure and gray themes, if its icon field is empty
 
 ---
 

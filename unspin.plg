@@ -19,6 +19,9 @@
 >
 
 <CHANGES>
+### next
+- feat: Custom Tabs: a tab showing Unspin's page gets Unspin's icon in the azure and gray themes, if its icon field is empty
+
 ### 2026.12.13.83301-beta
 - fix: a file with more than one name (hard links) stays on the array
 - fix: a dry run logs each file's "Would promote" once, not on every read

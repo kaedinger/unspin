@@ -5,6 +5,9 @@
  */
 
 require_once __DIR__ . '/include/cfg.php';
+require_once __DIR__ . '/include/customtab-icon.php';
+
+customtab_icon(__DIR__ . '/Unspin.page');   // a Custom Tabs tab of this page gets Unspin's icon
 
 // Insert a space between the numeric part and the unit (e.g. "500MB" → "500 MB")
 function fmt_size($v) {
