@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name       "unspin">
   <!ENTITY author     "kaedinger">
-  <!ENTITY version   "2026.12.13.83301-beta">
+  <!ENTITY version   "2026.12.29.49817-beta">
   <!ENTITY launch     "Utilities/Unspin">
   <!ENTITY releaseURL "https://github.com/kaedinger/unspin/releases/latest/download">
   <!ENTITY pluginURL  "&releaseURL;/unspin.plg">
@@ -19,7 +19,7 @@
 >
 
 <CHANGES>
-### next
+### 2026.12.29.49817-beta
 - feat: Custom Tabs: a tab showing Unspin's page gets Unspin's icon in the azure and gray themes, if its icon field is empty
 
 ### 2026.12.13.83301-beta
