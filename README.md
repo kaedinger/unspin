@@ -111,33 +111,6 @@ The commit it names is the source to read.
 
 ---
 
-## Project Structure
-
-```
-unspin/
-├── unspin.plg                          # Plugin manifest (install/remove)
-├── src/
-│   └── unspind.cpp                     # C++ fanotify daemon (compiled by CI)
-├── etc/
-│   └── rc.d/
-│       └── rc.unspin                   # Service init script (start/stop/restart/status)
-└── usr/
-    └── local/
-        ├── emhttp/plugins/unspin/
-        │   ├── Unspin.page             # Unraid page registration
-        │   ├── Unspin.php              # Settings UI (render)
-        │   ├── include/
-        │   │   ├── exec.php            # POST action handler (save/start/stop/etc.)
-        │   │   ├── cfg.php             # Shared config/share-parsing helpers
-        │   │   ├── channel.php         # Release channels: installed channel, newest versions
-        │   │   └── log_scan.php        # Shared log-tail/scan helpers
-        │   └── unspin.cfg.default      # Default config
-        └── sbin/
-            └── unspind                 # Compiled daemon binary (built by CI)
-```
-
----
-
 ## Configuration Reference
 
 | Key | Default | Description |
